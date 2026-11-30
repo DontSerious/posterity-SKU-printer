@@ -241,3 +241,29 @@ input.dbq:focus { outline: none; border-color: #2f6fed; background: #fff; }
 textarea.dbimport { min-height: 120px; margin-top: 8px; }
 
 .hidden { display: none !important; }
+
+.lastpaper { margin: 6px 0 0; }
+.lastpaper.unknown { color: #b54708; }
+.tasks .paused {
+  display: flex; align-items: center; gap: 12px;
+  padding: 8px 12px; margin-bottom: 10px; border-radius: 6px;
+  background: #fff4e5; color: #8a4b08;
+}
+.tasks .paused.hidden { display: none; }
+.tasklist { list-style: none; margin: 0; padding: 0; }
+.tasklist li {
+  display: flex; align-items: center; gap: 10px;
+  padding: 6px 0; border-bottom: 1px solid #eef1f4;
+}
+.tasklist li:last-child { border-bottom: none; }
+.tasklist .muted, .tasklist .sent { color: #6b7480; }
+.tasklist .state { min-width: 96px; font-variant-numeric: tabular-nums; }
+.tasklist .state.printing { color: #2f6fed; font-weight: 600; }
+.tasklist .what { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sizedlg { max-width: 460px; border: 1px solid #e2e6ea; border-radius: 8px; padding: 18px; }
+.sizedlg::backdrop { background: rgba(28, 32, 36, 0.35); }
+.sizemsg { margin: 0 0 10px; color: #b42318; font-weight: 600; white-space: pre-line; }
+.sizesum { margin: 0 0 14px; max-height: 180px; overflow: auto; font: 12px/1.5 ui-monospace, Consolas, monospace; color: #47505b; white-space: pre-wrap; }
+.sizesum:empty { display: none; }
+.sizedlg .btns { display: flex; gap: 8px; flex-wrap: wrap; }
+.tasks .paused button, .tasklist button { width: auto; flex: none; margin: 0; }

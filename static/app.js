@@ -39,6 +39,7 @@ function applyI18n() {
   renderDb();
   renderFilePages();
   if (lastRaw) $('rawSummary').textContent = t('raw.summary', lastRaw.count);
+  renderTasks();
 }
 
 function switchLang() {
@@ -134,6 +135,8 @@ async function init() {
   await loadPapers(sel.value, cfg);
 
   refreshPreview();
+  pollTasks();
+  setInterval(pollTasks, 2000);
 }
 
 function applyConfig(cfg) {
@@ -622,12 +625,15 @@ async function submitFilePrint(dryRun) {
   const pages = pickedInfo ? pickedInfo.pages : 1;
   const office = !dryRun && isOfficePrinter();
   const p = paperSpec();
+  let decision = { go: true, confirmed: null };
+  const summary = t('file.confirm', pickedFile.name, pages, copies, pages * copies,
+                    $('printer').value, p.width_mm, p.height_mm);
   if (!dryRun) {
-    const ok = office
-      ? confirm(t('file.confirmA4', pickedFile.name, pages, copies, pages * copies, $('printer').value))
-      : confirm(t('file.confirm', pickedFile.name, pages, copies, pages * copies,
-                  $('printer').value, p.width_mm, p.height_mm));
-    if (!ok) return;
+    decision = office
+      ? { go: confirm(t('file.confirmA4', pickedFile.name, pages, copies, pages * copies, $('printer').value)),
+          confirmed: null }
+      : await sizeGate(p, summary);
+    if (!decision.go) return;
   }
 
   const btn = dryRun ? $('dry') : $('print');
@@ -642,10 +648,15 @@ async function submitFilePrint(dryRun) {
   fd.append('dry_run', dryRun ? '1' : '0');
   fd.append('paper', JSON.stringify(p));
   fd.append('use_paper', '1');
+  const send = (confirmed) => {
+    fd.set('confirmed', JSON.stringify(confirmed));
+    return fetch('/api/print-file', { method: 'POST', body: fd });
+  };
   try {
-    const res = await fetch('/api/print-file', { method: 'POST', body: fd });
+    const res = await retryIfRefused(await send(decision.confirmed), p, summary, send);
+    if (!res) return;
     const data = await res.json();
-    if (!data.ok) throw new Error(data.error || 'Failed');
+    if (!data.ok) throw new Error(data.deleted ? deletedText(data) : (data.error || 'Failed'));
     el.className = 'result ok';
     el.textContent = dryRun
       ? t('dry.done', data.files.length, data.total_labels, data.files.join('\n'))
@@ -659,6 +670,7 @@ async function submitFilePrint(dryRun) {
     btn.disabled = false;
     btn.textContent = old;
     refreshSummary();
+    pollTasks();
   }
 }
 
@@ -920,10 +932,20 @@ async function submitPrint(dryRun) {
 
   const p = paperSpec();
   const total = sel.reduce((a, r) => a + r.qty, 0);
+  const list = sel.map((r) => `  ${r.sku}  ×${r.qty}`).join('\n');
+  const summary = t('confirm', sel.length, total, $('printer').value, p.width_mm, p.height_mm, list);
+  let decision = { go: true, confirmed: null };
   if (!dryRun) {
-    const list = sel.map((r) => `  ${r.sku}  ×${r.qty}`).join('\n');
-    if (!confirm(t('confirm', sel.length, total, $('printer').value, p.width_mm, p.height_mm, list))) return;
+    decision = isOfficePrinter() ? { go: confirm(summary), confirmed: null } : await sizeGate(p, summary);
+    if (!decision.go) return;
   }
+  const send = (confirmed) => fetch('/api/print', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      printer: $('printer').value, rows: sel, paper: p, layout: layout(), dry_run: dryRun, confirmed,
+    }),
+  });
 
   const btn = dryRun ? $('dry') : $('print');
   const old = btn.textContent;
@@ -931,15 +953,10 @@ async function submitPrint(dryRun) {
   btn.textContent = t(dryRun ? 'btn.drying' : 'btn.printing');
   const el = $('printResult');
   try {
-    const res = await fetch('/api/print', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        printer: $('printer').value, rows: sel, paper: p, layout: layout(), dry_run: dryRun,
-      }),
-    });
+    const res = await retryIfRefused(await send(decision.confirmed), p, summary, send);
+    if (!res) return;
     const data = await res.json();
-    if (!data.ok) throw new Error(data.error || 'Failed');
+    if (!data.ok) throw new Error(data.deleted ? deletedText(data) : (data.error || 'Failed'));
     el.className = 'result ok';
     el.textContent = dryRun
       ? t('dry.done', data.files.length, data.total_labels, data.files.join('\n'))
@@ -957,25 +974,31 @@ async function submitPrint(dryRun) {
     btn.disabled = false;
     btn.textContent = old;
     refreshSummary();
+    pollTasks();
   }
 }
 
 // 回退一张纸：装纸后机器会多走一张空白去找间隙，收回来下一张就印在它上面。
 // 不出纸，所以不弹确认框。
 async function submitBackfeed() {
+  const p = paperSpec();
+  const decision = await sizeGate(p, null);
+  if (!decision.go) return;
+  const send = (confirmed) => fetch('/api/backfeed', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ printer: $('printer').value, paper: p, confirmed }),
+  });
   const btn = $('backfeed');
   const old = btn.textContent;
   btn.disabled = true;
   btn.textContent = t('btn.backfeeding');
   const el = $('printResult');
   try {
-    const res = await fetch('/api/backfeed', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ printer: $('printer').value, paper: paperSpec() }),
-    });
+    const res = await retryIfRefused(await send(decision.confirmed), p, null, send);
+    if (!res) return;
     const data = await res.json();
-    if (!data.ok) throw new Error(data.error || 'Failed');
+    if (!data.ok) throw new Error(data.deleted ? deletedText(data) : (data.error || 'Failed'));
     el.className = 'result ok';
     el.textContent = t('backfeed.done', data.mm);
   } catch (e) {
@@ -985,6 +1008,146 @@ async function submitBackfeed() {
     btn.disabled = false;
     btn.textContent = old;
   }
+}
+
+let taskSnap = null;
+
+const fmtSize = (s) => `${s[0]} × ${s[1]}`;
+const fmtTime = (ts) => new Date(ts * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false });
+
+function deletedText(data) {
+  return t(data.stopped ? 'tasks.deletedPrinting' : 'tasks.deleted');
+}
+
+async function pollTasks() {
+  try {
+    taskSnap = await (await fetch('/api/tasks')).json();
+  } catch (e) {
+    return;
+  }
+  renderTasks();
+}
+
+function renderTasks() {
+  const s = taskSnap;
+  if (!s) return;
+  const L = s.last;
+  const lp = $('lastPaper');
+  lp.classList.toggle('unknown', !!(L && L.unknown));
+  lp.textContent = !L ? t('last.none')
+    : L.unknown ? t('last.unknown', fmtTime(L.at))
+      : t('last.size', fmtSize(L.size), fmtTime(L.at), t('src.' + L.source));
+
+  $('taskPaused').classList.toggle('hidden', !s.paused);
+  const ul = $('taskList');
+  ul.innerHTML = '';
+  const line = (cls, html) => {
+    const li = document.createElement('li');
+    li.className = cls;
+    li.innerHTML = html;
+    ul.appendChild(li);
+    return li;
+  };
+  if (!s.queue) {
+    line('muted', esc(t('tasks.spooler')));
+    return;
+  }
+  s.tasks.forEach((task) => {
+    const printing = task.state === 'printing';
+    const li = line('', `
+      <span class="state ${printing ? 'printing' : ''}">${esc(printing ? t('tasks.printing', task.sent, task.total) : t('tasks.queued', task.total))}</span>
+      <span class="what">${esc(t('src.' + task.source))} · ${esc(task.title || '')} · ${esc(fmtSize(task.size))} mm</span>
+      <button class="secondary">${esc(t('tasks.del'))}</button>`);
+    li.querySelector('button').addEventListener('click', () => deleteTask(task));
+  });
+  (s.recent || []).forEach((task) => line('sent', esc(t('tasks.sent', task.title || t('src.' + task.source), task.sent))));
+  if (!s.tasks.length && !(s.recent || []).length) line('muted', esc(t('tasks.none')));
+}
+
+async function deleteTask(task) {
+  if (!confirm(t('tasks.delConfirm', task.title || t('src.' + task.source)))) return;
+  const el = $('printResult');
+  const res = await fetch('/api/tasks/delete', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: task.id }),
+  });
+  const data = await res.json();
+  el.className = data.ok ? 'result ok' : 'result err';
+  el.textContent = !data.ok ? data.error : deletedText({ stopped: task.state === 'printing' });
+  pollTasks();
+}
+
+async function resumeTasks() {
+  await fetch('/api/tasks/resume', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+  pollTasks();
+}
+
+function sizeDiffers(exp, p) {
+  if (!exp || !exp.basis) return false;
+  if (exp.basis === 'unknown') return true;
+  const r = (x) => Math.round(x * 10) / 10;
+  return exp.size[0] !== r(p.width_mm) || exp.size[1] !== r(p.height_mm);
+}
+
+function sizeDialog(exp, p, summary) {
+  const req = fmtSize([p.width_mm, p.height_mm]);
+  const dlg = $('sizeDlg');
+  $('sizeMsg').textContent = exp.basis === 'unknown' ? t('size.unknownMsg', req)
+    : exp.basis === 'queued' ? t('size.queuedMsg', fmtSize(exp.size), req)
+      : t('size.lastMsg', fmtSize(exp.size), fmtTime(exp.at), req);
+  $('sizeSummary').textContent = summary || '';
+  $('sizeGo').textContent = t('size.go', req);
+  $('sizeSwitch').textContent = exp.size ? t('size.switch', fmtSize(exp.size)) : '';
+  $('sizeSwitch').classList.toggle('hidden', !exp.size);
+  $('sizeCancel').textContent = t('size.cancel');
+  return new Promise((resolve) => {
+    const done = (answer) => {
+      dlg.onclose = null;
+      dlg.close();
+      if (answer === 'switch') switchPaperTo(exp.size);
+      else if (answer === 'cancel') {
+        $('printResult').className = 'result';
+        $('printResult').textContent = t('size.cancelled');
+      }
+      resolve(answer);
+    };
+    $('sizeGo').onclick = () => done('go');
+    $('sizeSwitch').onclick = () => done('switch');
+    $('sizeCancel').onclick = () => done('cancel');
+    dlg.onclose = () => resolve('cancel');
+    dlg.showModal();
+  });
+}
+
+function switchPaperTo(size) {
+  const qi = QUICK_SIZES.findIndex(([w, h]) => w === size[0] && h === size[1]);
+  $('paper').value = qi >= 0 ? 'q' + qi : 'custom';
+  $('wmm').value = size[0];
+  $('hmm').value = size[1];
+  onPaperChange();
+  const el = $('printResult');
+  el.className = 'result';
+  el.textContent = t('size.switched', fmtSize(size));
+}
+
+async function sizeGate(p, summary) {
+  let exp = null;
+  try {
+    exp = (await (await fetch('/api/tasks')).json()).expect;
+  } catch (e) {
+    exp = null;
+  }
+  if (sizeDiffers(exp, p)) {
+    return (await sizeDialog(exp, p, summary)) === 'go' ? { go: true, confirmed: p } : { go: false };
+  }
+  if (summary !== null && !confirm(summary)) return { go: false };
+  return { go: true, confirmed: null };
+}
+
+async function retryIfRefused(res, p, summary, send) {
+  if (res.status !== 409) return res;
+  const m = (await res.json()).mismatch;
+  const answer = await sizeDialog({ size: m.expected, basis: m.basis, at: m.at }, p, summary);
+  return answer === 'go' ? send(p) : null;
 }
 
 // --------------------------------------------------------------------------- //
@@ -1079,6 +1242,7 @@ function bind() {
   $('print').addEventListener('click', () => (fileMode() ? submitFilePrint(false) : submitPrint(false)));
   $('dry').addEventListener('click', () => (fileMode() ? submitFilePrint(true) : submitPrint(true)));
   $('backfeed').addEventListener('click', submitBackfeed);
+  $('taskResume').addEventListener('click', resumeTasks);
 
   const dropF = $('dropFile');
   dropF.addEventListener('click', () => $('fileDoc').click());

@@ -19,3 +19,7 @@ skus.db-journal
 
 # 本机配置，含 ERP 打印桥的 token。新机器从 config.example.json 复制一份
 config.json
+
+# 上次出纸尺寸（print_tasks.py）：本机运行数据
+last_paper.json
+last_paper.json.tmp
