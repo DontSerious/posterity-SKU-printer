@@ -192,13 +192,27 @@ def encode_backfeed(width_mm: float, height_mm: float) -> tuple[bytes, int]:
     return "".join(line + "\r\n" for line in lines).encode("ascii"), dots
 
 
+_RESYNC = b"\xff" * _CHUNK_BYTES + b"\r\nCLS\r\n"
+
+
 class UsblpDevice:
     """打印任务队列（print_tasks.TaskQueue）用的设备：/dev/usb/lpN。
 
     非阻塞写 + select：标签机暂停、掀盖或缓冲区满时 usblp 的阻塞 write() 会一直等下去，
     没有超时（drivers/usb/class/usblp.c），删除就没法生效。这里每 0.2 秒看一次 stop()。
     关电源时设备消失，write 抛 OSError，由队列收场。
+
+    非阻塞的 write() 交出最后一块就返回，那块还在 USB 上传；close() 会把它杀掉（usblp.c 的
+    usblp_write「Leave URB dangling, to be cleaned on close」，usblp_release 里 usb_kill_anchored_urbs），
+    标签机收不到这一单的尾巴，停在某条 BITMAP 中间不再回 ~HS。所以 write 等 poll 报可写才返回。
+
+    删到一半同样会停在 BITMAP 中间，下一单的字节会被当成位图吃掉。所以停过之后的下一次写，
+    先发 _RESYNC：补满一整块位图（0xFF 是白点）再 CLS，标签机回到读命令的状态。
+    两条都是 2026-12-01 在 CT-428D 上查出来的（#5 的真机验收）。
     """
+
+    def __init__(self):
+        self._resync = False
 
     def open(self, printer: str) -> int:
         dev = _device_of(printer)
@@ -210,6 +224,9 @@ class UsblpDevice:
             raise RuntimeError(f"没有权限写 {dev}：服务用户要在 lp 组里") from exc
 
     def write(self, fd: int, data: bytes, stop) -> bool:
+        if self._resync:
+            data = _RESYNC + data
+        self._resync = True
         view = memoryview(data)
         while view:
             if stop():
@@ -221,6 +238,10 @@ class UsblpDevice:
                 view = view[os.write(fd, view):]
             except BlockingIOError:
                 continue
+        while not select.select([], [fd], [], 0.2)[1]:
+            if stop():
+                return False
+        self._resync = False
         return True
 
     def close(self, fd: int) -> None:
