@@ -139,6 +139,7 @@
         <label><span data-i18n="set.wmm">宽 mm</span><input type="number" id="wmm" step="0.1" min="10" value="60"></label>
         <label><span data-i18n="set.hmm">高 mm</span><input type="number" id="hmm" step="0.1" min="10" value="30"></label>
       </div>
+      <p id="lastPaper" class="hint lastpaper"></p>
       <div class="row2">
         <label><span data-i18n="set.rotate">旋转</span>
           <select id="rotate">
@@ -195,7 +196,26 @@
       <p id="printResult" class="result"></p>
     </div>
   </section>
+
+  <section class="tasks">
+    <h2 data-i18n="tasks.title">打印任务</h2>
+    <div id="taskPaused" class="paused hidden">
+      <span data-i18n="tasks.paused">队列已暂停：刚删掉了一个打印中的任务。</span>
+      <button id="taskResume" class="primary" data-i18n="tasks.resume">继续</button>
+    </div>
+    <ul id="taskList" class="tasklist"></ul>
+  </section>
 </main>
+
+<dialog id="sizeDlg" class="sizedlg">
+  <p id="sizeMsg" class="sizemsg"></p>
+  <pre id="sizeSummary" class="sizesum"></pre>
+  <div class="btns">
+    <button id="sizeGo" class="primary"></button>
+    <button id="sizeSwitch" class="secondary"></button>
+    <button id="sizeCancel" class="secondary"></button>
+  </div>
+</dialog>
 
 <script src="{{ url_for('static', filename='i18n.js') }}"></script>
 <script src="{{ url_for('static', filename='app.js') }}"></script>

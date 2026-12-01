@@ -73,6 +73,19 @@ def _paper_from(payload: dict):
     )
 
 
+def _confirmed(p) -> tuple[float, float] | None:
+    """打印的人在拦截框里确认「机器里已经换成」的尺寸；没确认过就是 None。"""
+    try:
+        return (float(p["width_mm"]), float(p["height_mm"])) if p else None
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def _print_reply(res: dict):
+    """尺寸不符单独给 409，页面据此弹拦截框，而不是当成打印失败。"""
+    return jsonify(res), (409 if res.get("mismatch") else 200)
+
+
 def _image_bytes_from_request() -> bytes | None:
     f = request.files.get("image")
     if f:
@@ -382,14 +395,18 @@ def api_print_file():
             printer = request.form.get("printer") or ""
             if not printer:
                 return jsonify({"ok": False, "error": "没有选择打印机"}), 400
+            try:
+                confirmed = _confirmed(json.loads(request.form.get("confirmed") or "null"))
+            except ValueError:
+                confirmed = None
             res = printing.print_images(printer, pages, paper, copies,
-                                        job_name=f.filename or "Label file")
+                                        job_name=f.filename or "Label file", confirmed=confirmed)
     except Exception as exc:  # noqa: BLE001
         return jsonify({"ok": False, "error": f"打印失败: {exc}"}), 500
 
     res["pages"] = len(pages)
     res["paper"] = {"width_mm": paper.width_mm, "height_mm": paper.height_mm}
-    return jsonify(res)
+    return _print_reply(res)
 
 
 @app.post("/api/print-sheet")
@@ -421,7 +438,8 @@ def api_backfeed():
     if not printer:
         return jsonify({"ok": False, "error": "没有选择打印机"}), 400
     try:
-        return jsonify(printing.backfeed(printer, _paper_from(payload)))
+        return _print_reply(printing.backfeed(printer, _paper_from(payload),
+                                              _confirmed(payload.get("confirmed"))))
     except Exception as exc:  # noqa: BLE001
         return jsonify({"ok": False, "error": f"回退失败: {exc}"}), 500
 
@@ -462,7 +480,8 @@ def api_print():
             printer = payload.get("printer") or ""
             if not printer:
                 return jsonify({"ok": False, "error": "没有选择打印机"}), 400
-            res = printing.print_labels(printer, rows, paper, layout)
+            res = printing.print_labels(printer, rows, paper, layout,
+                                        confirmed=_confirmed(payload.get("confirmed")))
     except Exception as exc:  # noqa: BLE001
         return jsonify({"ok": False, "error": f"打印失败: {exc}"}), 500
 
@@ -478,7 +497,36 @@ def api_print():
         except Exception as exc:  # noqa: BLE001
             print(f"[skudb] 自动入库失败: {exc}")
 
-    return jsonify(res)
+    return _print_reply(res)
+
+
+@app.get("/api/tasks")
+def api_tasks():
+    import printing
+
+    return jsonify(printing.tasks())
+
+
+@app.post("/api/tasks/delete")
+def api_tasks_delete():
+    import printing
+
+    payload = request.get_json(silent=True) or {}
+    try:
+        task_id = int(payload.get("id"))
+    except (TypeError, ValueError):
+        return jsonify({"ok": False, "error": "缺少任务 id"}), 400
+    if not printing.QUEUE.delete(task_id):
+        return jsonify({"ok": False, "error": "这个打印任务已经不在列表里了"}), 404
+    return jsonify({"ok": True})
+
+
+@app.post("/api/tasks/resume")
+def api_tasks_resume():
+    import printing
+
+    printing.QUEUE.resume()
+    return jsonify({"ok": True})
 
 
 # --------------------------------------------------------------------------- #
@@ -675,7 +723,7 @@ if __name__ == "__main__":
         # Win32 259），纸不出。它们本来也是每次现读现用的，重启没有意义。
         extra_files = [
             os.path.join(BASE_DIR, f)
-            for f in ("app.py", "ocr.py", "label.py", "printing.py", "printing_tspl.py",
+            for f in ("app.py", "ocr.py", "label.py", "printing.py", "printing_tspl.py", "print_tasks.py",
                       "learned.py", "skudb.py")
         ]
 

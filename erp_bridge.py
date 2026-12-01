@@ -61,7 +61,7 @@ def _handle_job(job: dict, cfg_erp: dict) -> dict:
     if not printer:
         return {"job_id": job["id"], "ok": False, "error": "本机没有可用打印机"}
     res = printing.print_images(printer, pages, paper, int(job.get("copies") or 1),
-                                job_name=job.get("filename") or "ERP labels")
+                                job_name=job.get("filename") or "ERP labels", source="erp")
     if not res.get("ok"):
         return {"job_id": job["id"], "ok": False, "error": res.get("error") or "打印失败"}
     return {"job_id": job["id"], "ok": True, "printed": res.get("printed", 0)}

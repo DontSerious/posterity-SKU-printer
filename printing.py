@@ -6,6 +6,9 @@
 - Windows：GDI + 厂商驱动（本文件里的 win32 代码）。
 - 其余（gw 那台 Debian）：printing_tspl.py，把同一张位图包成 TSPL 直写 /dev/usb/lpN。
   每个公开函数开头那句 `if not WINDOWS` 就是分岔点，Windows 那条路一行没动。
+
+QUEUE 是标签机前面的打印任务队列和上次出纸尺寸（print_tasks.py，issue #5）。
+Windows 上不排队（spooler 排），只用它比对尺寸、记上次出纸尺寸。
 """
 
 from __future__ import annotations
@@ -14,6 +17,7 @@ import os
 import sys
 from dataclasses import dataclass
 
+import print_tasks
 from label import DPI as LABEL_DPI
 from label import Layout, mm_to_px, render_label
 
@@ -31,6 +35,15 @@ else:
     import printing_tspl as _tspl
 
 DMPAPER_USER = 256
+
+QUEUE = print_tasks.TaskQueue(
+    None if WINDOWS else _tspl.UsblpDevice(),
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "last_paper.json"),
+)
+
+
+def _title(skus: list[str]) -> str:
+    return ", ".join(skus[:3]) + (f" …（共 {len(skus)} 种）" if len(skus) > 3 else "")
 
 # ADR-0002
 
@@ -183,8 +196,12 @@ def print_labels(
     paper: PaperSpec,
     layout: Layout | dict | None = None,
     job_name: str = "SKU Labels",
+    confirmed=None,
 ) -> dict:
-    """rows: [{"sku": "EU-PRO-01", "qty": 3}, ...]，每行按 qty 出 qty 张相同标签。"""
+    """rows: [{"sku": "EU-PRO-01", "qty": 3}, ...]，每行按 qty 出 qty 张相同标签。
+
+    标签机这条路先比对尺寸：不符时回 {"ok": False, "mismatch": …}，不出纸。
+    confirmed 是打印的人确认过「机器里已经换成」的尺寸 (宽, 高)。"""
     if isinstance(layout, dict) or layout is None:
         layout = Layout.from_dict(layout)
 
@@ -202,13 +219,18 @@ def print_labels(
             (render_label(sku, paper.width_mm, paper.height_mm, layout, canvas_px=(w_px, h_px)), qty)
             for sku, qty in jobs
         ]
+        skus = [s for s, _ in jobs]
         if cups:
             printed = _cups.print_images(printer, pages, LABEL_DPI, job_name)
-        else:
-            printed = _tspl.send(printer, pages, paper.width_mm, paper.height_mm)
-        return {"ok": True, "printed": printed, "canvas_px": [w_px, h_px],
-                "skus": [s for s, _ in jobs]}
+            return {"ok": True, "printed": printed, "canvas_px": [w_px, h_px], "skus": skus}
+        header, blobs = _tspl.encode_parts(pages, paper.width_mm, paper.height_mm)
+        res = QUEUE.submit(printer, (paper.width_mm, paper.height_mm), header, blobs,
+                           source="sku", title=_title(skus), confirmed=confirmed)
+        return dict(res, canvas_px=[w_px, h_px], skus=skus)
 
+    bad = QUEUE.check((paper.width_mm, paper.height_mm), confirmed)
+    if bad:
+        return print_tasks.refused(bad)
     dc = _make_dc(printer, paper)
     try:
         w_px = dc.GetDeviceCaps(win32con.HORZRES)
@@ -233,6 +255,7 @@ def print_labels(
     finally:
         dc.DeleteDC()
 
+    QUEUE.record((paper.width_mm, paper.height_mm), "sku")
     return {
         "ok": True,
         "printed": printed,
@@ -267,6 +290,8 @@ def print_images(
     paper: PaperSpec,
     copies: int = 1,
     job_name: str = "Label file",
+    source: str = "file",
+    confirmed=None,
 ) -> dict:
     """打印现成的图片（PDF 每页一张 / 上传的 PNG），等比缩放居中到整页。
 
@@ -284,9 +309,14 @@ def print_images(
         w_px, h_px = _tspl.canvas_px(paper.width_mm, paper.height_mm)
         n = max(1, int(copies))
         pages = [(fit_to_canvas(img, w_px, h_px), n) for img in images]
-        printed = _tspl.send(printer, pages, paper.width_mm, paper.height_mm)
-        return {"ok": True, "printed": printed, "canvas_px": [w_px, h_px]}
+        header, blobs = _tspl.encode_parts(pages, paper.width_mm, paper.height_mm)
+        res = QUEUE.submit(printer, (paper.width_mm, paper.height_mm), header, blobs,
+                           source=source, title=job_name, confirmed=confirmed)
+        return dict(res, canvas_px=[w_px, h_px])
 
+    bad = QUEUE.check((paper.width_mm, paper.height_mm), confirmed, source)
+    if bad:
+        return print_tasks.refused(bad)
     dc = _make_dc(printer, paper)
     try:
         w_px = dc.GetDeviceCaps(win32con.HORZRES)
@@ -307,6 +337,7 @@ def print_images(
     finally:
         dc.DeleteDC()
 
+    QUEUE.record((paper.width_mm, paper.height_mm), source)
     return {"ok": True, "printed": printed, "canvas_px": [w_px, h_px]}
 
 
@@ -340,16 +371,20 @@ def print_sheet(printer: str, data: bytes) -> dict:
     return {"ok": True, "receipt": receipt, "printer": printer}
 
 
-def backfeed(printer: str, paper: PaperSpec) -> dict:
+def backfeed(printer: str, paper: PaperSpec, confirmed=None) -> dict:
     """往回退一张纸（标签高 + 间隙），收回装纸时多走出去的那张空白。不出纸。
 
     只有 TSPL 直写那条路能做：Windows 上中间隔着驱动，GDI 没有"退纸"这个动作。
+    退多远按标签纸算，所以也要比对尺寸；回退不出纸，不改上次出纸尺寸。
     """
     if WINDOWS:
         raise RuntimeError("回退纸只在 gw（Linux，TSPL 直写）上支持")
     if _is_cups(printer):
         raise RuntimeError(f"{printer} 是普通打印机，回退纸只对标签机有用")
-    dots = _tspl.backfeed(printer, paper.width_mm, paper.height_mm)
+    data, dots = _tspl.encode_backfeed(paper.width_mm, paper.height_mm)
+    res = QUEUE.backfeed(printer, (paper.width_mm, paper.height_mm), data, confirmed)
+    if not res["ok"]:
+        return res
     return {"ok": True, "dots": dots, "mm": round(dots / _tspl.DPI * 25.4, 1)}
 
 
@@ -403,3 +438,8 @@ def dry_run_labels(
         files.append(os.path.abspath(path))
         total += qty
     return {"ok": True, "printed": 0, "dry_run": True, "total_labels": total, "files": files}
+
+
+def tasks() -> dict:
+    """任务列表区块读的那一份：排队中 + 打印中、刚发完的、上次出纸尺寸、暂停没有。"""
+    return dict(QUEUE.snapshot(), queue=not WINDOWS)

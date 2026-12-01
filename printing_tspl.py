@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import glob
 import os
-import threading
+import select
 
 from PIL import Image
 
@@ -48,9 +48,6 @@ _SETUP = (
 # 25600 // 90 = 284，向下取到 8 的倍数 = 280，和截获一致；60×30 的 240 行不用切。
 _CHUNK_BYTES = 25600
 
-# 网页和 ERP 打印桥是两个线程，Windows 上 spooler 替我们排队，这里得自己排：
-# 两个作业的字节交错写进同一个设备，打印机会把半张图当命令解析。
-_lock = threading.Lock()
 
 
 # --------------------------------------------------------------------------- #
@@ -150,13 +147,16 @@ def _bitmap(img: Image.Image) -> tuple[int, int, bytes]:
     return wbytes, h, bw.tobytes()
 
 
-def encode_job(pages: list[tuple[Image.Image, int]], width_mm: float, height_mm: float) -> bytes:
-    """pages: [(整张标签的位图, 张数), …] → 一个完整作业的 TSPL 字节。纯函数。
+def encode_parts(pages: list[tuple[Image.Image, int]], width_mm: float,
+                 height_mm: float) -> tuple[bytes, list[bytes]]:
+    """pages: [(整张标签的位图, 张数), …] → (TSPL 设置命令, [每张标签的 TSPL 字节, …])。纯函数。
 
     每张都重发一遍位图、各自 PRINT 1,1，照驱动的做法；不用 PRINT 1,N 合并。
+    按张拆开，是为了打印任务队列能一张一张地写、在两张之间停下（print_tasks.py）。
     """
-    out = bytearray("".join(line + "\r\n" for line in _SETUP).encode("ascii"))
+    header = "".join(line + "\r\n" for line in _SETUP).encode("ascii")
     size = f"SIZE {width_mm:.1f} mm,{height_mm:.1f} mm\r\nCLS\r\n\r\n".encode("ascii")
+    labels = []
     for img, copies in pages:
         wbytes, h, data = _bitmap(img)
         rows = max(8, (_CHUNK_BYTES // wbytes) // 8 * 8)
@@ -167,9 +167,14 @@ def encode_job(pages: list[tuple[Image.Image, int]], width_mm: float, height_mm:
             page += data[y * wbytes:(y + n) * wbytes]
             page += b"\r\n"
         page += b"PRINT 1,1\r\n"
-        for _ in range(max(1, int(copies))):
-            out += page
-    return bytes(out)
+        labels += [bytes(page)] * max(1, int(copies))
+    return header, labels
+
+
+def encode_job(pages: list[tuple[Image.Image, int]], width_mm: float, height_mm: float) -> bytes:
+    """一次打印的全部 TSPL 字节（设置命令 + 每张标签）。checks/tspl_capture.py 拿它对照驱动截获。"""
+    header, labels = encode_parts(pages, width_mm, height_mm)
+    return header + b"".join(labels)
 
 
 GAP_MM = 3.48
@@ -187,31 +192,57 @@ def encode_backfeed(width_mm: float, height_mm: float) -> tuple[bytes, int]:
     return "".join(line + "\r\n" for line in lines).encode("ascii"), dots
 
 
-def backfeed(printer: str, width_mm: float, height_mm: float) -> int:
-    """回退一张纸，返回退了多少点。"""
-    data, dots = encode_backfeed(width_mm, height_mm)
-    _write(printer, data)
-    return dots
+_RESYNC = b"\xff" * _CHUNK_BYTES + b"\r\nCLS\r\n"
 
 
-def send(printer: str, pages: list[tuple[Image.Image, int]], width_mm: float, height_mm: float) -> int:
-    """编码并写进设备，返回出了几张。写不进去就抛 OSError / RuntimeError，由调用方报给用户。"""
-    _write(printer, encode_job(pages, width_mm, height_mm))
-    return sum(max(1, int(c)) for _, c in pages)
+class UsblpDevice:
+    """打印任务队列（print_tasks.TaskQueue）用的设备：/dev/usb/lpN。
 
+    非阻塞写 + select：标签机暂停、掀盖或缓冲区满时 usblp 的阻塞 write() 会一直等下去，
+    没有超时（drivers/usb/class/usblp.c），删除就没法生效。这里每 0.2 秒看一次 stop()。
+    关电源时设备消失，write 抛 OSError，由队列收场。
 
-def _write(printer: str, data: bytes) -> None:
-    dev = _device_of(printer)
-    if not dev:
-        raise RuntimeError(f"找不到打印机 {printer}（/dev/usb/lp* 里没有它，USB 线插好了吗）")
-    with _lock:
+    非阻塞的 write() 交出最后一块就返回，那块还在 USB 上传；close() 会把它杀掉（usblp.c 的
+    usblp_write「Leave URB dangling, to be cleaned on close」，usblp_release 里 usb_kill_anchored_urbs），
+    标签机收不到这一单的尾巴，停在某条 BITMAP 中间不再回 ~HS。所以 write 等 poll 报可写才返回。
+
+    删到一半同样会停在 BITMAP 中间，下一单的字节会被当成位图吃掉。所以停过之后的下一次写，
+    先发 _RESYNC：补满一整块位图（0xFF 是白点）再 CLS，标签机回到读命令的状态。
+    两条都是 2026-12-01 在 CT-428D 上查出来的（#5 的真机验收）。
+    """
+
+    def __init__(self):
+        self._resync = False
+
+    def open(self, printer: str) -> int:
+        dev = _device_of(printer)
+        if not dev:
+            raise RuntimeError(f"找不到打印机 {printer}（/dev/usb/lp* 里没有它，USB 线插好了吗）")
         try:
-            fd = os.open(dev, os.O_WRONLY)
+            return os.open(dev, os.O_WRONLY | os.O_NONBLOCK)
         except PermissionError as exc:
             raise RuntimeError(f"没有权限写 {dev}：服务用户要在 lp 组里") from exc
-        try:
-            view = memoryview(data)
-            while view:
+
+    def write(self, fd: int, data: bytes, stop) -> bool:
+        if self._resync:
+            data = _RESYNC + data
+        self._resync = True
+        view = memoryview(data)
+        while view:
+            if stop():
+                return False
+            _, ready, _ = select.select([], [fd], [], 0.2)
+            if not ready:
+                continue
+            try:
                 view = view[os.write(fd, view):]
-        finally:
-            os.close(fd)
+            except BlockingIOError:
+                continue
+        while not select.select([], [fd], [], 0.2)[1]:
+            if stop():
+                return False
+        self._resync = False
+        return True
+
+    def close(self, fd: int) -> None:
+        os.close(fd)
