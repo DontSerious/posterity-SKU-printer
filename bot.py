@@ -516,8 +516,8 @@ class Desk:
             ("看预览图", lambda: self._preview(bot, w)),
             ("换标签纸", lambda: self._ask_paper(bot, w)),
             ("加上条码" if plain else "只印文字，不要条码", lambda: self._set_text_only(bot, w, not plain)),
-            ("改型号或张数", lambda: self._ask_which_row(bot, w, "改哪一行？回数字：", self._ask_new_row)),
-            ("去掉一行", lambda: self._ask_which_row(bot, w, "去掉哪一行？回数字：", self._drop))])
+            ("改 SKU 或张数（某一行认错了）", lambda: self._ask_which_row(bot, w, "改哪一行？回数字：", self._ask_new_row)),
+            ("去掉一行，不打它", lambda: self._ask_which_row(bot, w, "去掉哪一行？回数字：", self._drop))])
 
     def _set_text_only(self, bot: str, w: Waiting, on: bool) -> None:
         self._change(bot, w, layout=dict(w.layout, text_only=on))
@@ -529,7 +529,7 @@ class Desk:
     def _ask_new_row(self, bot: str, w: Waiting, row: int, before: str = "") -> None:
         r = w.rows[row - 1]
         self._ask(bot, f"{before}第 {row} 行现在是 {r['sku']} ×{r['qty']}。\n只改张数，回数字，比如 5\n"
-                       "改型号，回型号，比如 US-PRO-06，或者 US-PRO-06 X5",
+                       "SKU 不对，回正确的 SKU，比如 US-PRO-06，或者 US-PRO-06 X5",
                   free=lambda text: self._new_row(bot, w, row, text), back=lambda: self._change(bot, w))
 
     def _new_row(self, bot: str, w: Waiting, row: int, text: str) -> None:

@@ -528,12 +528,12 @@ def test_text_only_and_barcode_by_number(chat, monkeypatch):
 
 def test_change_a_row_by_number(chat):
     reply = chat.say("US-PRO-06 X2\nEU-PRO-01 X1")
-    rows = pick(chat, reply, "改型号或张数")
+    rows = pick(chat, reply, "改 SKU 或张数")
     assert "1 US-PRO-06 ×2" in rows and "2 EU-PRO-01 ×1" in rows
     assert "EU-PRO-01 ×1" in chat.say("2")
     reply = chat.say("5")
     assert "2. EU-PRO-01 ×5" in reply and "共 7 张" in reply
-    pick(chat, reply, "改型号或张数")
+    pick(chat, reply, "改 SKU 或张数")
     chat.say("1")
     assert "1. US-PRO-07 ×2" in chat.say("US-PRO-07")
 
