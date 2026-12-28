@@ -34,6 +34,7 @@ import wechat
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 SIZES = ((60.0, 30.0), (90.0, 50.0), (100.0, 100.0), (100.0, 150.0))
+PDF_SIZE = (100.0, 150.0)
 HEAD_MM = 104.0
 MIN_MM, MAX_MM = 15.0, 300.0
 SNAP_MM = 1.0
@@ -76,9 +77,9 @@ class Unknown(Exception):
 
 
 def label_size(w: float, h: float) -> tuple[float, float] | None:
-    """PDF 页面打在哪种标签纸上；None = 太大，归 A4 打印机。
+    """这个尺寸对应哪种标签纸；None = 太宽，标签机打不下。
 
-    差 1 mm 以内归到菜单里的标签纸：打印服务比对尺寸精确到 0.1 mm，99.8 × 99.8 的 PDF 会被当成换了纸。
+    差 1 mm 以内归到菜单里的标签纸：打印服务比对尺寸精确到 0.1 mm，99.8 × 99.8 会被当成换了纸。
     方向不论，打印时会自动转。"""
     short, long = sorted((w, h))
     if short > HEAD_MM:
@@ -296,6 +297,7 @@ class Waiting:
     sheet_total: int | None = None
     data: bytes = b""
     pages: int = 0
+    page: tuple[float, float] | None = None
     copies: int = 1
     change_paper: bool = False
 
@@ -590,10 +592,12 @@ class Desk:
             self._set_text_only(bot, w, on)
 
     def _ask_paper(self, bot: str, w: Waiting) -> None:
+        page = label_size(*w.page) if w.page else None
         inside = tuple((self._printer.tasks().get("expect") or {}).get("size") or ())
         options = []
         for size in SIZES:
-            notes = [n for n, yes in (("现在选的", size == w.size), ("机器里现在应该是这种", size == inside)) if yes]
+            notes = [n for n, yes in (("现在选的", size == w.size), ("和 PDF 页面一样大", size == page),
+                                          ("机器里现在应该是这种", size == inside)) if yes]
             options.append((f"{size[0]:g}×{size[1]:g}" + (f"（{'，'.join(notes)}）" if notes else ""),
                             lambda size=size: self._set_paper(bot, w, size)))
         options.append(("别的尺寸", lambda: self._ask_size(bot, w)))
@@ -617,13 +621,7 @@ class Desk:
         if w.kind == "rows":
             self._change(bot, w, size=size, paper=_paper(size), change_paper=False)
             return
-        label = self._printer.settings()["label"]
-        if not label:
-            raise Refused("找不到标签机，USB 线插好了吗")
-        self._say(bot, f"正在按 {fmt(size)} 重出样张，好了发给你确认。")
-        info = self._printer.pages(w.title, w.data, size)
-        if self._show_pages(bot, w.title, info):
-            self._change(bot, w, size=size, printer=label, change_paper=False)
+        self._redraw(bot, w, size)
 
     def _show_pages(self, bot: str, name: str, info: dict) -> bool:
         """把每页的图发出去。False = 没发成，已经告诉人了。"""
@@ -638,14 +636,16 @@ class Desk:
 
     def _ask_pdf(self, bot: str, w: Waiting) -> None:
         lines = [f"[{w.no}] {w.title}：{w.pages} 页，每页 {w.copies} 份",
-                 f"打在标签纸 {fmt(w.size)} 上，上面的图就是印出来的样子" if w.size else "打在 A4 打印机上，见上面的图"]
+                 f"打在标签纸 {fmt(w.size)} 上，上面的图就是印出来的样子" if w.size else "打在 A4 打印机上，见上面的图",
+                 f"PDF 页面原来是 {fmt(w.page)}"]
         if w.pages > PREVIEW_PAGES:
             lines.append(f"⚠ 图里只有前 {PREVIEW_PAGES} 页，后面 {w.pages - PREVIEW_PAGES} 页没有给你看")
         lines += ["", "回数字："]
+        a4 = [("改用 A4 打印机", lambda: self._redraw(bot, w, None))] if w.size else []
         self._ask(bot, "\n".join(lines), [
             ("打印", lambda: self.on_text(bot, f"打印 {w.no}")),
             ("换标签纸" if w.size else "改打在标签纸上", lambda: self._ask_paper(bot, w)),
-            ("改份数", lambda: self._ask_copies(bot, w))])
+            ("改份数", lambda: self._ask_copies(bot, w)), *a4])
 
     def _ask_copies(self, bot: str, w: Waiting, before: str = "") -> None:
         def got(text):
@@ -657,19 +657,28 @@ class Desk:
         self._ask(bot, f"{before}每页打几份？回数字，1 到 {MAX_COPIES}", free=got, back=lambda: self._change(bot, w))
 
     def _new_pdf(self, bot: str, name: str, data: bytes) -> None:
+        """PDF 不管页面多大都先按 PDF_SIZE 排，等比缩放，人看着图再换。没有标签机才直接排到 A4 打印机。"""
         s = self._printer.settings()
-        info = self._printer.pages(name, data)
-        size = label_size(info["width_mm"], info["height_mm"])
+        size, printer = (PDF_SIZE, s["label"]) if s["label"] else (None, s["office"])
+        if not printer:
+            raise Refused("找不到打印机，标签机的 USB 线插好了吗")
+        info = self._printer.pages(name, data, size)
+        if not self._show_pages(bot, name, info):
+            return
+        w = Waiting(self._number(bot), "pdf", name, printer, size, data=data, pages=info["pages"],
+                    page=(info["width_mm"], info["height_mm"]))
+        self._add(bot, w)
+        self._ask_pdf(bot, w)
+
+    def _redraw(self, bot: str, w: Waiting, size: tuple[float, float] | None) -> None:
+        """一份 PDF 换标签纸，或者改到 A4 打印机（size = None）：重出样张，发成了才换。"""
+        s = self._printer.settings()
         printer = s["label"] if size else s["office"]
         if not printer:
             raise Refused("找不到标签机，USB 线插好了吗" if size else "找不到 A4 打印机")
-        if size:
-            info = self._printer.pages(name, data, size)
-        if not self._show_pages(bot, name, info):
-            return
-        w = Waiting(self._number(bot), "pdf", name, printer, size, data=data, pages=info["pages"])
-        self._add(bot, w)
-        self._ask_pdf(bot, w)
+        self._say(bot, f"正在按 {fmt(size) if size else 'A4'} 重出样张，好了发给你确认。")
+        if self._show_pages(bot, w.title, self._printer.pages(w.title, w.data, size)):
+            self._change(bot, w, size=size, printer=printer, change_paper=False)
 
     def _on_edit(self, bot: str, row: int, new: str | None) -> None:
         w = self._latest(bot, "rows")
@@ -753,6 +762,10 @@ class Desk:
 
         with self._lock:
             none = not any(shot(w) for w in self._live(bot))
+        w = self._latest(bot, "pdf")
+        if none and w:
+            self._guard(bot, self._redraw, w, None)
+            return
         if none:
             self._say(bot, "现在没有等着的截图。「A4」是把截图整张打在一页 A4 上，先发截图。")
             return

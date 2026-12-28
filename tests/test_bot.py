@@ -349,19 +349,20 @@ def test_a4_prints_the_screenshot_once_and_no_labels(chat, dev, a4, monkeypatch)
     ((89.5, 50.4), (90, 50)), ((98, 98), (98, 98)), ((104, 200), (104, 200)),
     ((210, 297), None), ((105, 148), None),
 ])
-def test_which_printer_and_paper_a_page_goes_to(page, size):
+def test_which_label_paper_a_size_means(page, size):
     assert bot.label_size(*page) == size
 
 
 def test_pdf_is_shown_as_a_picture_before_the_question(chat, wx, dev):
+    """The developer, 2026-12-28: a PDF is printed on 100×150 unless told otherwise."""
     reply = chat.send_file("labels.pdf", pdf(99.8, 99.8, pages=2))
     assert "收到「labels.pdf」" in wx.sent[0] and isinstance(wx.sent[1], bytes) and "1 打印" in wx.sent[2]
-    assert "2 页" in reply and "100×100" in reply
+    assert "2 页" in reply and "标签纸 100×150" in reply and "99.8×99.8" in reply
     time.sleep(0.1)
     assert dev.written == []
     chat.say("打印")
     chat.hears("2 张标签已发给标签机")
-    assert last_size() == [100.0, 100.0]
+    assert last_size() == [100.0, 150.0]
 
 
 @pytest.mark.parametrize("page, grey", [((60, 30), 0), ((30, 60), 0), ((60, 30), 100), ((60, 30), 200)])
@@ -380,8 +381,7 @@ def test_the_picture_is_what_the_printer_gets(url, dev, page, grey):
 def test_the_picture_in_the_chat_is_the_black_and_white_one(chat, wx, grey, black):
     chat.send_file("labels.pdf", pdf(60, 30, grey=grey))
     seen = Image.open(io.BytesIO(wx.pictures()[0])).convert("L")
-    middle_of_the_square = seen.getpixel((seen.width // 4, seen.height // 3 + 20))
-    assert middle_of_the_square == (0 if black else 255)
+    assert (seen.getextrema()[0] == 0) == black
 
 
 def test_pdf_whose_picture_cannot_be_sent_cannot_be_confirmed(chat, wx, dev):
@@ -400,10 +400,10 @@ def test_absurd_copies_print_nothing_and_keep_the_question(chat, dev, copies):
     chat.hears("1 张标签已发给标签机")
 
 
-def test_large_pdf_goes_to_the_a4_printer_as_the_original_file(chat, dev, a4, wx):
+def test_pdf_goes_to_the_a4_printer_as_the_original_file_when_asked(chat, dev, a4, wx):
     data = pdf(210, 297)
-    assert "A4 打印机" in chat.send_file("list.pdf", data)
-    assert wx.pictures() and a4 == []
+    reply = pick(chat, chat.send_file("list.pdf", data), "A4 打印机")
+    assert "打在 A4 打印机上" in reply and len(wx.pictures()) == 2 and a4 == []
     chat.say("打印 2份")
     chat.hears("已交给 A4 打印机")
     assert a4 == [("file", data, 2)] and dev.written == []
@@ -412,7 +412,7 @@ def test_large_pdf_goes_to_the_a4_printer_as_the_original_file(chat, dev, a4, wx
 def test_long_pdf_says_which_pages_were_not_shown(chat, wx):
     reply = chat.send_file("labels.pdf", pdf(60, 30, pages=23))
     assert "前 20 页" in reply and "3 页没有给你看" in reply
-    assert len(wx.pictures()) == 2
+    assert len(wx.pictures()) == 5
 
 
 def test_other_files_are_refused(chat, dev):
@@ -615,12 +615,12 @@ def test_paper_the_label_printer_cannot_take_is_asked_again(chat, words):
 def test_other_paper_for_a_pdf_is_shown_again(chat, wx, dev, a4):
     chat.send_file("list.pdf", pdf(210, 297))
     before = len(wx.pictures())
-    reply = pick(chat, chat.say("换纸"), "100×150")
-    assert len(wx.pictures()) == before + 1 and "重出样张" in reply and "打在标签纸 100×150" in reply
+    reply = pick(chat, chat.say("换纸"), "90×50")
+    assert len(wx.pictures()) == before + 1 and "重出样张" in reply and "打在标签纸 90×50" in reply
     assert dev.written == []
     chat.say("打印")
     chat.hears("1 张标签已发给标签机")
-    assert last_size() == [100.0, 150.0] and a4 == []
+    assert last_size() == [90.0, 50.0] and a4 == []
 
 
 def test_pdf_copies_by_number(chat, dev):
