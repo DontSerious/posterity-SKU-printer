@@ -197,6 +197,7 @@ def print_labels(
     layout: Layout | dict | None = None,
     job_name: str = "SKU Labels",
     confirmed=None,
+    source: str = "sku",
 ) -> dict:
     """rows: [{"sku": "EU-PRO-01", "qty": 3}, ...]，每行按 qty 出 qty 张相同标签。
 
@@ -225,7 +226,7 @@ def print_labels(
             return {"ok": True, "printed": printed, "canvas_px": [w_px, h_px], "skus": skus}
         header, blobs = _tspl.encode_parts(pages, paper.width_mm, paper.height_mm)
         res = QUEUE.submit(printer, (paper.width_mm, paper.height_mm), header, blobs,
-                           source="sku", title=_title(skus), confirmed=confirmed)
+                           source=source, title=_title(skus), confirmed=confirmed)
         return dict(res, canvas_px=[w_px, h_px], skus=skus)
 
     bad = QUEUE.check((paper.width_mm, paper.height_mm), confirmed)
@@ -255,7 +256,7 @@ def print_labels(
     finally:
         dc.DeleteDC()
 
-    QUEUE.record((paper.width_mm, paper.height_mm), "sku")
+    QUEUE.record((paper.width_mm, paper.height_mm), source)
     return {
         "ok": True,
         "printed": printed,
@@ -282,6 +283,17 @@ def fit_to_canvas(img, w_px: int, h_px: int):
     canvas = Image.new("RGB", (w_px, h_px), "white")
     canvas.paste(page, ((w_px - tw) // 2, (h_px - th) // 2))
     return canvas
+
+
+def as_printed(img, paper: PaperSpec):
+    """一页印在这张标签纸上的样子：和真打同一个 fit_to_canvas，再按同一个阈值变成纯黑白。
+
+    热敏头没有灰度，浅灰、浅色的字会整个消失（printing_tspl._bitmap）。预览要让人看见这一点。"""
+    w_px, h_px = mm_to_px(paper.width_mm), mm_to_px(paper.height_mm)
+    if not WINDOWS:
+        w_px, h_px = _tspl.canvas_px(paper.width_mm, paper.height_mm)
+    grey = fit_to_canvas(img, w_px, h_px).convert("L")
+    return grey.point(lambda v: 255 if v >= 128 else 0)
 
 
 def print_images(

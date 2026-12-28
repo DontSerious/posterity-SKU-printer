@@ -81,6 +81,11 @@ def _confirmed(p) -> tuple[float, float] | None:
         return None
 
 
+def _source(asked, default: str) -> str:
+    """打印任务的来源。只有微信机器人（bot.py）会自报；别的值一律按入口算，尤其不能自称 erp：它不比对尺寸。"""
+    return "bot" if asked == "bot" else default
+
+
 def _print_reply(res: dict):
     """尺寸不符单独给 409，页面据此弹拦截框，而不是当成打印失败。"""
     return jsonify(res), (409 if res.get("mismatch") else 200)
@@ -311,17 +316,32 @@ def api_file_info():
     """只读：页数 + 从 PDF 读出的纸张尺寸 + 每一页的缩略图。不打印。
 
     缩略图每页都给（页面上按网格列出来）。单页给大图；多页每张压到 320 px 以内，
-    600 页上限时一次也就几 MB，局域网里一次拉完比按页再请求简单（服务端不留文件）。"""
+    600 页上限时一次也就几 MB，局域网里一次拉完比按页再请求简单（服务端不留文件）。
+
+    两个可选字段给微信机器人用：带 paper（同 /api/print-file）时，每页是印在那张标签纸上的样子，
+    和真打同一套缩放与黑白化；带 max_pages 时只出前几页的图。"""
     f = request.files.get("file")
     if not f:
         return jsonify({"ok": False, "error": "没有收到文件"}), 400
     try:
-        pages, w_mm, h_mm = _pages_from_upload(f.read(), f.filename, dpi=120)
+        asked = json.loads(request.form.get("paper") or "null")
+        paper = _paper_from({"paper": asked}) if asked else None
+        max_pages = int(request.form.get("max_pages") or _MAX_FILE_PAGES)
+        pages, w_mm, h_mm = _pages_from_upload(f.read(), f.filename, dpi=300 if paper else 120)
     except Exception as exc:  # noqa: BLE001
         return jsonify({"ok": False, "error": f"读取文件失败: {exc}"}), 400
     box = 520 if len(pages) == 1 else 320
+    if paper:
+        import printing
+
+        box = 1200
+        looks = (printing.as_printed(p, paper) for p in pages[:max_pages])
+    else:
+        if "max_pages" in request.form:
+            box = 1200
+        looks = iter(pages[:max_pages])
     previews = []
-    for page in pages:
+    for page in looks:
         thumb = page.copy()
         thumb.thumbnail((box, box))
         buf = io.BytesIO()
@@ -376,7 +396,7 @@ def api_print_file():
         except (ValueError, TypeError):
             paper_in = {}
         paper = _paper_from({"paper": paper_in})
-        if use_paper:
+        if use_paper and request.form.get("remember") != "0":
             # 和 /api/print 一样记下这次的打印机和纸：两边用的是同一组设置，下次打开就是它
             cfg = load_config()
             cfg["printer"] = printer or cfg.get("printer", "")
@@ -400,7 +420,8 @@ def api_print_file():
             except ValueError:
                 confirmed = None
             res = printing.print_images(printer, pages, paper, copies,
-                                        job_name=f.filename or "Label file", confirmed=confirmed)
+                                        job_name=f.filename or "Label file", confirmed=confirmed,
+                                        source=_source(request.form.get("source"), "file"))
     except Exception as exc:  # noqa: BLE001
         return jsonify({"ok": False, "error": f"打印失败: {exc}"}), 500
 
@@ -471,7 +492,8 @@ def api_print():
     }
     if layout:
         cfg["layout"].update(layout)
-    save_config(cfg)
+    if payload.get("remember", True):
+        save_config(cfg)
 
     try:
         if dry_run:
@@ -481,7 +503,8 @@ def api_print():
             if not printer:
                 return jsonify({"ok": False, "error": "没有选择打印机"}), 400
             res = printing.print_labels(printer, rows, paper, layout,
-                                        confirmed=_confirmed(payload.get("confirmed")))
+                                        confirmed=_confirmed(payload.get("confirmed")),
+                                        source=_source(payload.get("source"), "sku"))
     except Exception as exc:  # noqa: BLE001
         return jsonify({"ok": False, "error": f"打印失败: {exc}"}), 500
 

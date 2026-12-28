@@ -1,0 +1,16 @@
+[Unit]
+Description=WeChat print bot (bind page on :5001, prints through sku-printer on :5000)
+After=network-online.target sku-printer.service
+Wants=network-online.target
+
+[Service]
+User=tomato
+WorkingDirectory=/home/tomato/sku-barcode-printer
+Environment=PATH=/home/tomato/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/home/tomato/.local/bin/uv run --frozen python bot.py
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

@@ -12,6 +12,9 @@ dependencies = [
     "pywin32>=312 ; sys_platform == 'win32'",
     "numpy>=2.5.1",
     "pypdfium2>=4.30.0",
+    "requests>=2.32",
+    "cryptography>=46",
+    "qrcode>=8.2",
 ]
 
 [tool.uv]

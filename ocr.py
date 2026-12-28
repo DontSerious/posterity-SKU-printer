@@ -301,6 +301,30 @@ def _qty_from_header(sku: dict, cells: list[dict], header: dict) -> int | None:
     return min(found, key=lambda f: f[1]["cx"])[0]
 
 
+def sheet_total(items) -> int | None:
+    """装箱单最下面那一行里 `Total` 列的合计，机器人拿它核对各行加起来的张数。
+
+    只认有 `SKU` 和数量两个表头的图，取最后一个 SKU 下方、数量列里最靠上的整数。
+    没读到就是 None：没有合计行的表是正常的，不算识别失败。"""
+    cells = [c for box, txt, score in items for c in _explode(box, txt, score)]
+    header = _find_header(cells)
+    if header is None or not header["qty"]:
+        return None
+    pattern = re.compile(DEFAULT_SKU_REGEX)
+    skus = [c for c in cells if c["cy"] > header["bottom"] and _in_sku_column(c, header)
+            and _looks_like_sku(c["text"], pattern)]
+    if not skus:
+        return None
+
+    def gap(b, c):
+        return max(b["x0"] - c["cx"], 0.0, c["cx"] - b["x1"])
+
+    bottom = max(c["bot"] for c in skus)
+    below = [c for c in cells if c["cy"] > bottom and _read_qty(c["text"].strip()) is not None
+             and min(gap(h, c) for h in header["qty"]) <= min(gap(b, c) for b in header["band"])]
+    return _read_qty(min(below, key=lambda c: c["cy"])["text"].strip()) if below else None
+
+
 def _join_dangling_dash(row: list[dict], near_only: bool = False) -> list[dict]:
     """把被空格拆断的 SKU 粘回去：`SAN-NAT-` + `CRY` → `SAN-NAT-CRY`。
 
@@ -611,6 +635,7 @@ def recognize(
     rows = parse_rows(items, sku_regex, min_score, lookup=lookup)
     return {
         "rows": rows,
+        "sheet_total": sheet_total(items),
         "raw_count": len(items),
         "raw_texts": [t for _, t, _ in items],
     }

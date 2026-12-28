@@ -88,6 +88,27 @@ def test_without_a_total_header_region_columns_are_still_not_sku():
     assert ocr.parse_rows(header + body) == []
 
 
+def _sheet(*last):
+    return HEADER + [
+        cell(36, 120, 200, "White Sand (2 Bags 250gr)"), cell(270, 120, 380, "SS-SAN-NAT"),
+        cell(495, 120, 505, "6"), cell(570, 120, 580, "1"), cell(770, 120, 780, "4"),
+        cell(36, 150, 200, "Mini black type C"), cell(270, 150, 430, "EU4-SS-mn-GL-AU-BK"),
+        cell(495, 150, 505, "2"), cell(670, 150, 680, "1"), cell(770, 150, 780, "1"), *last]
+
+
+def test_the_total_row_is_read_from_the_total_column():
+    last = [cell(570, 180, 580, "1"), cell(670, 180, 680, "1"), cell(495, 180, 505, "8"), cell(770, 180, 780, "5")]
+    assert ocr.sheet_total(_sheet(*last)) == 8
+
+
+def test_a_total_row_whose_total_was_not_read_is_not_replaced_by_a_region():
+    assert ocr.sheet_total(_sheet(cell(570, 180, 580, "1"), cell(770, 180, 780, "5"))) is None
+
+
+def test_a_picture_without_the_table_header_has_no_total():
+    assert ocr.sheet_total([cell(36, 10, 200, "US-PRO-06"), cell(300, 10, 320, "2"), cell(300, 40, 320, "2")]) is None
+
+
 def test_no_header_still_glues_a_dangling_dash_across_a_gap():
     # README: without a SKU header nothing changes; `SAN-NAT-` + `CRY` is ocr._join_dangling_dash's own example
     items = [(_box(100, 0, 180, 24), "SAN-NAT-", 0.99), (_box(215, 0, 245, 24), "CRY", 0.99),

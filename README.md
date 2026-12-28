@@ -319,3 +319,37 @@ gw 上没有厂商驱动，也不装 CUPS。`printing_tspl.py` 把同一张 203d
 接口：`GET /api/tasks`（列表、上次出纸尺寸、暂停没有），`POST /api/tasks/delete` `{"id": n}`，`POST /api/tasks/resume`。打印接口尺寸不符时回 409 和 `mismatch`，带上 `confirmed: {width_mm, height_mm}` 再发一次就放行。测试在 `tests/test_print_tasks.py`（假标签机）。
 
 **还没在真标签机上核过**（DontSerious/posterity-SKU-printer#5 的真机清单）：非阻塞写 + `select` 在 usblp 上的表现；有没有哪条命令能清掉标签机里已收下的标签（`~JA`、`<ESC>!R`、USB SOFT_RESET）；打印过程中 `~HS` 能不能报剩余张数。
+
+
+## 微信机器人
+
+同事在自己的微信里把截图、SKU 清单或 PDF 发给机器人，看过它回的内容，回复「打印」才出纸。为什么这样定见 `docs/adr/0003-wechat-bot-confirms-everything.md`，规格是 #6。
+
+**绑定**：在办公室网络里打开打印网页那台机器的 5001 端口，写名字、扫码、在手机上确认。每人各扫一次，只有本人能用，不能拉进群。名字变红「已失效」就由本人重新扫。
+
+**能回复的话**（有几件在等时带上编号）：
+
+| 回复 | 做什么 |
+|---|---|
+| `打印`、`打印 2`、`全部打印` | 出纸 |
+| `打印 3份` | PDF 打 3 份（最多 50）；清单的张数写在每一行里 |
+| `改 3 US-PRO-06 X2`、`删 3` | 改、去掉最近那份清单的第 3 行；改过的截图识别会被记住，和网页上改一样 |
+| `A4` | 截图整张打在一页 A4 上，不打标签 |
+| `已换` | 标签纸和上次出纸尺寸不同时，确认机器里装对了 |
+| `取消` | 不打 |
+
+收到图片或文件先回一句，再识别或转换。30 分钟没回复就作废。比机器人的内容还早发出的「打印」不算数。
+
+**PDF 打在哪**：短边不超过 104 mm 走标签机，和菜单里的标签纸差 1 mm 以内按那种纸算；更大的走 A4 打印机，原文件照打。图最多发前 20 页，没发的会说明。
+
+**运行**：单独的服务 `sku-print-bot`，经 HTTP 用 5000 端口的打印服务，重启它不影响正在打的任务。
+
+```bash
+sudo cp sku-print-bot.service /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now sku-print-bot
+journalctl -u sku-print-bot -f
+```
+
+绑定、收过的消息编号、交出去的任务在 `bot.db`（权限 0600，不进 git，里面有每个人的微信凭证）。待确认的东西只在内存里：重启后要重新发，不会误打。重启时正在打的那一单会告诉人去看打印机，不重打。日志里没有消息内容，也没有凭证。可改的环境变量：`SKU_PRINT_URL`、`BOT_DB`、`BOT_HOST`、`BOT_PORT`。
+
+文件：`bot.py`（对话、绑定页）、`wechat.py`（腾讯 iLink 协议）、`templates/bot.html`。测试 `tests/test_bot.py`（假微信 + 真的打印服务 + 假标签机）、`tests/test_wechat.py`。

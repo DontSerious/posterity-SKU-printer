@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>绑定微信打印机器人</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+  <style>
+    main { max-width: 760px; margin: 0 auto; }
+    .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+    .row input { flex: 1; min-width: 180px; padding: 8px 10px; border: 1px solid #dde2e8; border-radius: 6px; font: inherit; }
+    .row button.primary { margin: 0; }
+    #qr svg { width: 260px; height: 260px; display: block; margin: 14px auto 0; background: #fff; }
+    #state { text-align: center; font-size: 15px; margin: 12px 0 0; white-space: pre-line; }
+    #state.bad, .bad { color: #c62828; }
+    #state.good { color: #1b7a3d; font-weight: 600; }
+    #codeForm { justify-content: center; margin-top: 12px; }
+    #codeForm input { flex: none; width: 140px; }
+    #accounts { list-style: none; margin: 0; padding: 0; }
+    #accounts li { display: flex; gap: 12px; align-items: center; padding: 9px 0; border-top: 1px solid #eef0f2; }
+    #accounts li:first-child { border-top: none; }
+    #accounts b { flex: 1; font-weight: 600; overflow-wrap: anywhere; }
+    #accounts span { color: #6b7480; font-size: 13px; }
+    #accounts span.bad { color: #c62828; }
+    ol { margin: 0; padding-left: 20px; }
+  </style>
+</head>
+<body>
+<header><h1>微信打印机器人</h1></header>
+<main>
+  <section>
+    <h2>绑定你的微信</h2>
+    <form id="bindForm" class="row">
+      <input id="name" maxlength="30" placeholder="你的名字" aria-label="你的名字" required>
+      <button id="go" class="primary narrow">显示二维码</button>
+    </form>
+    <div id="qr"></div>
+    <p id="state" role="status"></p>
+    <form id="codeForm" class="row hidden">
+      <input id="code" inputmode="numeric" autocomplete="off" placeholder="手机上的数字" aria-label="手机上的数字" required>
+      <button class="primary narrow">提交</button>
+    </form>
+  </section>
+
+  <section>
+    <h2>已绑定</h2>
+    <ul id="accounts"></ul>
+  </section>
+
+  <section>
+    <h2>怎么用</h2>
+    <ol>
+      <li>绑定后，微信里会多一个聊天。把订单截图、SKU 清单或 PDF 发进去。</li>
+      <li>机器人把要打的内容发回来，PDF 会发图片。看过没问题，回复「打印」才出纸。</li>
+      <li>只有扫码的本人能用自己的机器人，不能拉进群。</li>
+    </ol>
+  </section>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+const TEXT = {
+  loading: ['正在取二维码…'],
+  scan: ['用手机微信扫一扫'],
+  code: ['手机微信上显示了一串数字，填到这里'],
+  checking: ['正在核对数字…'],
+  confirm: ['已扫码，请在手机上点确认'],
+  done: ['绑定好了。在微信的新聊天里发一句话试试', 'good'],
+  already: ['这个微信已经绑定过，直接用就行。\n用不了的话，先在下面解绑，再扫一次', 'good'],
+  timeout: ['二维码过期了，请重新点「显示二维码」', 'bad'],
+  failed: ['连不上微信，过一会儿再试', 'bad'],
+  gone: ['机器人重启过，请重新点「显示二维码」', 'bad'],
+};
+const ENDED = ['done', 'already', 'timeout', 'failed', 'gone'];
+let current = '';
+
+const post = (url, body) => fetch(url, {
+  method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+}).then((r) => r.json());
+
+function show(status, qr) {
+  const [text, cls] = TEXT[status] || [status];
+  $('state').textContent = text;
+  $('state').className = cls || '';
+  $('qr').innerHTML = status === 'scan' ? qr : '';
+  $('codeForm').classList.toggle('hidden', status !== 'code');
+}
+
+async function watch(id) {
+  let last = '';
+  while (current === id) {
+    let v;
+    try {
+      v = await (await fetch('/api/bind/' + id)).json();
+    } catch {
+      v = { status: 'gone' };
+    }
+    if (current !== id) return;
+    const key = v.status + (v.qr || '').length + (v.qr || '').slice(-200);
+    if (key !== last) show(v.status, v.qr);
+    if (v.status === 'code' && !last.startsWith('code')) { $('code').value = ''; $('code').focus(); }
+    last = key;
+    if (ENDED.includes(v.status)) break;
+    await new Promise((r) => setTimeout(r, 1000));
+  }
+  if (current === id) { $('go').disabled = false; list(); }
+}
+
+$('bindForm').onsubmit = async (e) => {
+  e.preventDefault();
+  $('go').disabled = true;
+  show('loading');
+  try {
+    const r = await post('/api/bind', { name: $('name').value });
+    if (!r.ok) throw new Error(r.error);
+    current = r.id;
+    watch(r.id);
+  } catch (err) {
+    $('state').textContent = err.message || '没办成，请再试一次';
+    $('state').className = 'bad';
+    $('go').disabled = false;
+  }
+};
+
+$('codeForm').onsubmit = async (e) => {
+  e.preventDefault();
+  await post('/api/bind/' + current + '/code', { code: $('code').value });
+};
+
+async function list() {
+  const accounts = await (await fetch('/api/accounts')).json();
+  $('accounts').replaceChildren(...accounts.map((a) => {
+    const li = document.createElement('li');
+    const name = document.createElement('b');
+    name.textContent = a.name;
+    const when = document.createElement('span');
+    when.textContent = a.expired ? '已失效，要本人重新扫码' : new Date(a.bound_at * 1000).toLocaleDateString('zh-CN') + ' 绑定';
+    when.className = a.expired ? 'bad' : '';
+    const off = document.createElement('button');
+    off.className = 'link';
+    off.textContent = '解绑';
+    off.onclick = async () => {
+      if (!confirm('解绑「' + a.name + '」？解绑后要重新扫码才能用。')) return;
+      await post('/api/unbind', { id: a.id });
+      list();
+    };
+    li.append(name, when, off);
+    return li;
+  }));
+  if (!accounts.length) $('accounts').innerHTML = '<li><span>还没有人绑定</span></li>';
+}
+list();
+</script>
+</body>
+</html>
