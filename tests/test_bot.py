@@ -454,7 +454,7 @@ def test_the_web_pages_settings_stay_as_they_were(chat, url, dev, tmp_path):
     before = {"printer": "LABEL", "paper": {"mode": "custom", "paper_id": 256, "width_mm": 60.0, "height_mm": 30.0},
               "layout": {"text_only": True}}
     (tmp_path / "config.json").write_text(json.dumps(before))
-    assert "mm，只打文字" in chat.say("US-PRO-06 X1")
+    assert "mm，条码加文字" in chat.say("US-PRO-06 X1")
     chat.say("打印")
     chat.hears("1 张标签已发给标签机")
     chat.send_file("labels.pdf", pdf(100, 100))

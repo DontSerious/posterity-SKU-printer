@@ -419,7 +419,7 @@ class Desk:
             raise Refused("找不到标签机，USB 线插好了吗")
         kept = [dict(r, origin=r["sku"] if data else "") for r in rows if r.get("selected", True)]
         w = Waiting(self._number(bot), "rows", title, s["label"], (s["paper"]["width_mm"], s["paper"]["height_mm"]),
-                    rows=kept, paper=s["paper"], layout=s["layout"], sheet_total=sheet_total, data=data)
+                    rows=kept, paper=s["paper"], layout=dict(s["layout"], text_only=False), sheet_total=sheet_total, data=data)
         self._add(bot, w)
         extra = [f"没认出这一行：{u}" for u in unparsed]
         extra += [f"没算进来（以前判过不是 SKU）：{r['sku']}" for r in rows if not r.get("selected", True)]
