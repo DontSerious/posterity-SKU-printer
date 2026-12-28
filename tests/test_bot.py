@@ -517,10 +517,10 @@ def test_text_only_and_barcode_by_number(chat, monkeypatch):
     layouts, real = [], printing.print_labels
     monkeypatch.setattr(printing, "print_labels", lambda *a, **kw: layouts.append(a[3]) or real(*a, **kw))
     reply = chat.say("US-PRO-06 X1")
-    assert "标签纸 60×30 mm，条码加文字" in reply and "条码加文字（现在就是）" in reply
+    assert "标签纸 60×30 mm，条码加文字" in reply and "打印条码" not in reply
     reply = pick(chat, reply, "只打文字")
-    assert "标签纸 60×30 mm，只打文字" in reply and "只打文字（现在就是）" in reply
-    reply = pick(chat, reply, "条码加文字")
+    assert "标签纸 60×30 mm，只打文字" in reply
+    reply = pick(chat, reply, "打印条码")
     assert "标签纸 60×30 mm，条码加文字" in reply
     assert "mm，只打文字" in chat.say("只打印文字")
     chat.say("打印")
@@ -550,7 +550,7 @@ def test_drop_a_row_by_number_or_leave_it(chat):
 
 
 def test_no_other_number_prints(chat, dev):
-    for number in "0234567":
+    for number in "023456":
         chat.say("US-PRO-06 X1")
         chat.say(number)
         chat.say("取消")

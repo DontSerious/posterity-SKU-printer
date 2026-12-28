@@ -513,8 +513,7 @@ class Desk:
             ("打印", lambda: self.on_text(bot, f"打印 {w.no}")),
             ("看预览图", lambda: self._preview(bot, w)),
             ("换标签纸", lambda: self._ask_paper(bot, w)),
-            ("只打文字" + ("（现在就是）" if plain else ""), lambda: self._set_text_only(bot, w, True)),
-            ("条码加文字" + ("" if plain else "（现在就是）"), lambda: self._set_text_only(bot, w, False)),
+            ("打印条码" if plain else "只打文字", lambda: self._set_text_only(bot, w, not plain)),
             ("改 SKU 或张数（某一行认错了）", lambda: self._ask_which_row(bot, w, "改哪一行？回数字：", self._ask_new_row)),
             ("去掉一行，不打它", lambda: self._ask_which_row(bot, w, "去掉哪一行？回数字：", self._drop)), *a4])
 
