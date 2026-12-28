@@ -400,8 +400,11 @@ class Desk:
             lines.append(f"和表格里的合计一致（{w.sheet_total}）" if w.sheet_total == w.count()
                          else f"⚠ 表格里的合计是 {w.sheet_total}，这里加起来是 {w.count()}，请核对")
         lines.append(f"标签纸 {fmt(w.size)}，{'只印文字' if w.layout.get('text_only') else '条码加文字'}")
-        lines.append("回复「打印」出纸，「取消」不打。改一行：改 3 US-PRO-06 X2；去掉一行：删 3"
-                     + ("；整张截图打在 A4 上：A4" if w.data else ""))
+        first = w.rows[0]
+        lines += ["", "没错就回复「打印」，不打就回复「取消」。", "有错可以先改，比如：",
+                  f"「改 1 {first['sku']} X{first['qty'] + 1}」= 第 1 行改成 {first['qty'] + 1} 张", "「删 1」= 第 1 行不打"]
+        if w.data:
+            lines.append("只想把这张截图打在一页 A4 上，回复「A4」。")
         return "\n".join(lines)
 
     def _new_pdf(self, bot: str, name: str, data: bytes) -> None:
@@ -452,7 +455,7 @@ class Desk:
     def _replace(self, bot: str, w: Waiting, row: int, new: str) -> None:
         got = self._printer.text(new)["rows"]
         if len(got) != 1:
-            self._say(bot, "没看懂要改成什么。这样写：改 3 US-PRO-06 X2")
+            self._say(bot, f"没看懂第 {row} 行要改成什么。比如「改 {row} US-PRO-06 X2」= 第 {row} 行改成 US-PRO-06，2 张。")
             return
         old = w.rows[row - 1]
         fixed = dict(got[0], qty=got[0]["qty"] if got[0]["qty_detected"] else old["qty"], qty_detected=True,
@@ -542,7 +545,7 @@ class Desk:
             w.copies = copies
         elif copies is not None and copies != 1:
             self._add(bot, w)
-            self._say(bot, "清单的张数写在每一行里。要改就回复：改 3 US-PRO-06 X2")
+            self._say(bot, "清单不能按份打，张数在每一行里。比如「改 1 US-PRO-06 X2」= 第 1 行改成 US-PRO-06，2 张。")
             return
         n = w.copies
         confirmed = w.size if paper_changed else None
