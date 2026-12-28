@@ -286,7 +286,7 @@ def test_screenshot_rows_are_marked_and_checked_against_the_total(chat, monkeypa
     read(monkeypatch, row("US-PRO-06", 2), row("EU-PRO-01", 1, low_confidence=True), row("EU-PRO-02", 1, qty_detected=False),
          row("A3-DW-AUR", 3, suggestion="A3-DW-AVR"), row("AIR-SEA", 1, selected=False), total=7)
     lines = chat.send_screenshot().split("\n")
-    line = {n: next(t for t in lines if t.startswith(f"第{n}行 ")) for n in (1, 2, 3, 4)}
+    line = dict(enumerate((t for t in lines if t.startswith("· ")), 1))
     assert "⚠" not in line[1]
     assert all("⚠" in line[n] for n in (2, 3, 4))
     assert "A3-DW-AVR" in line[4]
@@ -320,7 +320,7 @@ def test_every_picture_and_file_is_acknowledged_before_the_slow_work(chat, store
 def test_correct_and_drop_a_row(chat, dev, monkeypatch):
     read(monkeypatch, row("US-PRO-O6", 2), row("EU-PRO-01", 5), row("EU-PRO-02", 1))
     chat.send_screenshot()
-    assert "第1行 US-PRO-06 ×4" in chat.say("改 1 US-PRO-06 X4")
+    assert "· US-PRO-06 ×4" in chat.say("改 1 US-PRO-06 X4")
     reply = chat.say("删 2")
     assert "EU-PRO-01" not in reply and "2 行，共 5 张" in reply
     assert learned.snapshot()["fixes"]
@@ -331,7 +331,7 @@ def test_correct_and_drop_a_row(chat, dev, monkeypatch):
 def test_correcting_only_the_sku_keeps_the_quantity(chat, monkeypatch):
     read(monkeypatch, row("US-PRO-O6", 3))
     chat.send_screenshot()
-    assert "第1行 US-PRO-06 ×3" in chat.say("改 1 US-PRO-06")
+    assert "· US-PRO-06 ×3" in chat.say("改 1 US-PRO-06")
 
 
 def test_a4_prints_the_screenshot_once_and_no_labels(chat, dev, a4, monkeypatch):
@@ -534,10 +534,10 @@ def test_change_a_row_by_number(chat):
     assert "1 US-PRO-06 ×2" in rows and "2 EU-PRO-01 ×1" in rows
     assert "EU-PRO-01 ×1" in chat.say("2")
     reply = chat.say("5")
-    assert "第2行 EU-PRO-01 ×5" in reply and "共 7 张" in reply
+    assert "· EU-PRO-01 ×5" in reply and "共 7 张" in reply
     pick(chat, reply, "改 SKU 或张数")
     chat.say("1")
-    assert "第1行 US-PRO-07 ×2" in chat.say("US-PRO-07")
+    assert "· US-PRO-07 ×2" in chat.say("US-PRO-07")
 
 
 def test_drop_a_row_by_number_or_leave_it(chat):

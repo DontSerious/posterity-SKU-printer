@@ -427,7 +427,7 @@ class Desk:
         if not w.rows:
             return "\n".join([f"[{w.no}] {w.title}里没有可打的 SKU。", *extra])
         lines = [f"[{w.no}] {w.title}：{len(w.rows)} 行，共 {w.count()} 张"]
-        for i, r in enumerate(w.rows, 1):
+        for r in w.rows:
             notes = []
             if r.get("low_confidence"):
                 notes.append("看不太清")
@@ -437,7 +437,7 @@ class Desk:
                 notes.append(f"也可能是 {r['suggestion']}")
             if r.get("corrected_from"):
                 notes.append(f"从 {r['corrected_from']} 改正")
-            lines.append(f"第{i}行 {r['sku']} ×{r['qty']}" + (f"  ⚠ {'；'.join(notes)}" if notes else ""))
+            lines.append(f"· {r['sku']} ×{r['qty']}" + (f"  ⚠ {'；'.join(notes)}" if notes else ""))
         lines += extra
         if w.sheet_total is not None:
             lines.append(f"和表格里的合计一致（{w.sheet_total}）" if w.sheet_total == w.count()
