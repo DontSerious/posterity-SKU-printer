@@ -261,10 +261,11 @@ def test_a_question_older_than_30_minutes_no_longer_counts(chat, dev, monkeypatc
 def test_with_several_waiting_the_bot_asks_which(chat, dev):
     chat.say("US-PRO-06 X2")
     chat.say("EU-PRO-01 X1")
+    assert "[1] 文字清单 不打了" in pick(chat, chat.say("取消"), "[1]")
+    chat.say("A3-DW-AUR X4")
     reply = chat.say("打印")
-    assert "[1]" in reply and "[2]" in reply and dev.written == []
-    assert "取消 1" in chat.say("取消")
-    chat.say("打印 2")
+    assert "[2]" in reply and "[3]" in reply and dev.written == []
+    pick(chat, reply, "[2]")
     chat.hears("1 张标签已发给标签机")
     assert len(dev.labels()) == 1
 
@@ -272,7 +273,7 @@ def test_with_several_waiting_the_bot_asks_which(chat, dev):
 def test_print_all(chat, dev):
     chat.say("US-PRO-06 X2")
     chat.say("EU-PRO-01 X1")
-    chat.say("全部打印")
+    pick(chat, chat.say("打印"), "全部打印")
     wait_for(lambda: len(dev.labels()) == 3)
 
 
@@ -411,7 +412,7 @@ def test_large_pdf_goes_to_the_a4_printer_as_the_original_file(chat, dev, a4, wx
 def test_long_pdf_says_which_pages_were_not_shown(chat, wx):
     reply = chat.send_file("labels.pdf", pdf(60, 30, pages=23))
     assert "前 20 页" in reply and "3 页没有给你看" in reply
-    assert len(wx.pictures()) == 5
+    assert len(wx.pictures()) == 2
 
 
 def test_other_files_are_refused(chat, dev):
@@ -462,6 +463,140 @@ def test_the_web_pages_settings_stay_as_they_were(chat, url, dev, tmp_path):
     chat.say("已换")
     wait_for(lambda: len(dev.labels()) == 2)
     assert json.loads((tmp_path / "config.json").read_text()) == before
+
+
+def pick(chat, reply, label):
+    """Answer with the number that stands before the option the way a person reads it off the list."""
+    number = next(line.split(" ")[0] for line in reply.split("\n") if re.match(r"\d+ ", line) and label in line)
+    return chat.say(number)
+
+
+def test_changing_the_paper_goes_by_numbers(chat, dev):
+    """The developer, 2026-12-28: nothing to remember; I say 换纸, you list them, I pick 1, 2 or 3."""
+    chat.say("US-PRO-06 X1")
+    chat.say("打印")
+    chat.hears("1 张标签已发给标签机")
+    chat.say("EU-PRO-01 X1")
+    menu = chat.say("换纸")
+    assert re.search(r"^1 60×30.*机器里现在应该是这种", menu, re.M)
+    assert [t in menu for t in ("2 90×50", "3 100×100", "4 100×150")] == [True] * 3
+    assert "标签纸 90×50" in chat.say("2")
+    assert len(dev.labels()) == 1
+    chat.say("打印")
+    chat.hears("回复「已换」")
+    chat.say("已换")
+    wait_for(lambda: len(dev.labels()) == 2)
+    assert last_size() == [90.0, 50.0]
+    assert "标签纸 60×30" in chat.say("EU-PRO-01 X1")
+
+
+def test_preview_of_a_list_is_what_the_printer_gets(chat, url, wx, dev, monkeypatch):
+    """The developer, 2026-12-28: add a reply that makes you send a preview picture."""
+    drawn, real = [], bot.Printer.label
+    monkeypatch.setattr(bot.Printer, "label", lambda *a: drawn.append(real(*a)) or drawn[-1])
+    reply = chat.say("US-PRO-06 X1\nEU-PRO-01 X1")
+    reply = pick(chat, reply, "看预览图")
+    assert len(wx.pictures()) == 1 and "正在画预览图" in reply and "回复「打印」" in reply
+    assert dev.written == []
+    chat.say("打印")
+    chat.hears("2 张标签已发给标签机")
+    for picture, label in zip(drawn, dev.labels(), strict=True):
+        shown = Image.open(io.BytesIO(picture)).convert("1")
+        assert shown.tobytes() == printed_picture(label).crop((0, 0, *shown.size)).tobytes()
+
+
+def test_asking_for_a_preview_by_word_also_works_for_a_pdf(chat, wx):
+    assert "先把要打的" in chat.say("预览")
+    chat.send_file("labels.pdf", pdf(60, 30))
+    assert "回复「打印」" in chat.say("预览")
+    assert len(wx.pictures()) == 2 and wx.pictures()[0] == wx.pictures()[1]
+
+
+def test_text_only_and_barcode_by_number(chat, monkeypatch):
+    layouts, real = [], printing.print_labels
+    monkeypatch.setattr(printing, "print_labels", lambda *a, **kw: layouts.append(a[3]) or real(*a, **kw))
+    reply = chat.say("US-PRO-06 X1")
+    assert "条码加文字" in reply
+    reply = pick(chat, reply, "只印文字")
+    assert "标签纸 60×30 mm，只印文字" in reply
+    assert "条码加文字" in pick(chat, reply, "加上条码")
+    assert "只印文字\n" in chat.say("只打印文字")
+    chat.say("打印")
+    chat.hears("1 张标签已发给标签机")
+    assert layouts[0]["text_only"] is True
+
+
+def test_change_a_row_by_number(chat):
+    reply = chat.say("US-PRO-06 X2\nEU-PRO-01 X1")
+    rows = pick(chat, reply, "改型号或张数")
+    assert "1 US-PRO-06 ×2" in rows and "2 EU-PRO-01 ×1" in rows
+    assert "EU-PRO-01 ×1" in chat.say("2")
+    reply = chat.say("5")
+    assert "2. EU-PRO-01 ×5" in reply and "共 7 张" in reply
+    pick(chat, reply, "改型号或张数")
+    chat.say("1")
+    assert "1. US-PRO-07 ×2" in chat.say("US-PRO-07")
+
+
+def test_drop_a_row_by_number_or_leave_it(chat):
+    reply = chat.say("US-PRO-06 X2\nEU-PRO-01 X1")
+    pick(chat, reply, "去掉一行")
+    reply = chat.say("0")
+    assert "2 行，共 3 张" in reply
+    pick(chat, reply, "去掉一行")
+    assert "1 行，共 1 张" in chat.say("1")
+
+
+def test_a_number_alone_never_prints(chat, dev):
+    for number in "012345":
+        chat.say("US-PRO-06 X1")
+        chat.say(number)
+        chat.say("取消")
+    time.sleep(0.1)
+    assert dev.written == []
+
+
+def test_a_number_sent_before_the_list_does_not_count(chat):
+    early = time.time()
+    time.sleep(0.02)
+    chat.say("US-PRO-06 X1")
+    chat.say("换纸")
+    assert "不算数" in chat.say("2", at=early)
+    assert "标签纸 90×50" in chat.say("2")
+
+
+@pytest.mark.parametrize("words, size", [("80×40", "80×40"), ("100x100", "100×100"), ("100*150mm", "100×150"), ("50 X 90", "90×50")])
+def test_another_paper_size_can_be_typed(chat, words, size):
+    chat.say("US-PRO-06 X1")
+    pick(chat, chat.say("换纸"), "别的尺寸")
+    assert f"标签纸 {size} mm" in chat.say(words)
+
+
+@pytest.mark.parametrize("words", ["210×297", "3×3", "100×900"])
+def test_paper_the_label_printer_cannot_take_is_asked_again(chat, words):
+    chat.say("US-PRO-06 X1")
+    pick(chat, chat.say("换纸"), "别的尺寸")
+    assert "打不了" in chat.say(words)
+    assert "标签纸 80×40" in chat.say("80×40")
+
+
+def test_other_paper_for_a_pdf_is_shown_again(chat, wx, dev, a4):
+    chat.send_file("list.pdf", pdf(210, 297))
+    before = len(wx.pictures())
+    reply = pick(chat, chat.say("换纸"), "100×150")
+    assert len(wx.pictures()) == before + 1 and "重出样张" in reply and "打在标签纸 100×150" in reply
+    assert dev.written == []
+    chat.say("打印")
+    chat.hears("1 张标签已发给标签机")
+    assert last_size() == [100.0, 150.0] and a4 == []
+
+
+def test_pdf_copies_by_number(chat, dev):
+    pick(chat, chat.send_file("labels.pdf", pdf(60, 30, pages=2)), "改份数")
+    assert "太多了" in chat.say("51")
+    assert "2 页，每页 3 份" in chat.say("3")
+    chat.say("打印")
+    chat.hears("6 张标签已发给标签机")
 
 
 def test_the_task_list_names_the_bot_as_the_source(chat):

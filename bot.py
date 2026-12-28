@@ -35,24 +35,31 @@ import wechat
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 SIZES = ((60.0, 30.0), (90.0, 50.0), (100.0, 100.0), (100.0, 150.0))
 HEAD_MM = 104.0
+MIN_MM, MAX_MM = 15.0, 300.0
 SNAP_MM = 1.0
 EXPIRE_SECONDS = 30 * 60
 PREVIEW_PAGES = 20
-PER_PICTURE = 4
+PREVIEW_ROWS = 40
+PER_PICTURE, PER_PICTURE_SMALL, SMALL_PX = 4, 10, 420
 MAX_BYTES = 30 * 1024 * 1024
 MAX_COPIES = 50
+MAX_QTY = 500
 TEXT_CHUNK = 1500
 RETRY_EXPIRED_SECONDS = 3600
 CODE_SECONDS = 180
 
 HELP = ("发给我这三样之一：\n· 订单截图\n· SKU 清单，一行一个，比如 US-PRO-06 X2\n· PDF\n"
-        "我会先把要打的内容发给你看，你回复「打印」才出纸。")
+        "我会先把要打的内容发给你看，你回复「打印」才出纸。\n要看预览图、换标签纸、只印文字、改张数，我会列出来，你回数字选。")
 
 _PRINT = re.compile(r"^打印\s*#?(?:(\d+)(?!\d|\s*份))?\s*(?:(\d+)\s*份)?$")
 _CANCEL = re.compile(r"^取消\s*#?(\d+)?$")
 _A4 = re.compile(r"^A4\s*#?(\d+)?$", re.I)
-_CHANGED = re.compile(r"^已换\s*#?(\d+)?$")
+_CHANGED = re.compile(r"^(?:已换|换好)纸?了?\s*#?(\d+)?$")
 _DROP = re.compile(r"^删\s*(\d+)$")
+_SIZE = re.compile(r"^(\d+(?:\.\d+)?)\s*(?:mm)?\s*[x×*]\s*(\d+(?:\.\d+)?)\s*(?:mm)?$", re.I)
+_PAPER = re.compile(r"^换(?:标签)?纸\s*([^\n]*)$")
+_TEXT_ONLY = re.compile(r"^只(?:打印|印|打)文字$")
+_BARCODE = re.compile(r"^(?:带|加|打印|印)?条码(?:[加和+]文字)?$")
 _EDIT = re.compile(r"^改\s*(\d+)\s+(.+)$", re.S)
 
 
@@ -87,14 +94,23 @@ def fmt(size) -> str:
     return f"{size[0]:g}×{size[1]:g} mm"
 
 
+def _layout_name(layout: dict) -> str:
+    return "只印文字" if layout.get("text_only") else "条码加文字"
+
+
+def _pictures(info: dict) -> list[bytes]:
+    return [base64.b64decode(p.split(",", 1)[1]) for p in info["previews"]]
+
+
 def contact_sheets(pages: list[bytes]) -> list[bytes]:
-    """把每页的图拼成给人看的图，一张最多 PER_PICTURE 页，每页带框和页码。"""
+    """把每页的图拼成给人看的图，一张最多 PER_PICTURE 页（矮标签 PER_PICTURE_SMALL 页），每页带框和页码。"""
     from PIL import Image, ImageDraw, ImageFont
 
     font = ImageFont.load_default(36)
     out = []
-    for start in range(0, len(pages), PER_PICTURE):
-        group = [Image.open(io.BytesIO(p)).convert("RGB") for p in pages[start:start + PER_PICTURE]]
+    per = PER_PICTURE_SMALL if all(Image.open(io.BytesIO(p)).height <= SMALL_PX for p in pages) else PER_PICTURE
+    for start in range(0, len(pages), per):
+        group = [Image.open(io.BytesIO(p)).convert("RGB") for p in pages[start:start + per]]
         cols = 1 if len(group) == 1 else 2
         cell_w, cell_h = max(p.width for p in group), max(p.height for p in group)
         rows = -(-len(group) // cols)
@@ -225,6 +241,16 @@ class Printer:
             return next((p["name"] for p in printers if p.get("kind", "label") == kind), "")
         return {"label": first("label"), "office": first("office"), "paper": cfg["paper"], "layout": cfg["layout"]}
 
+    def label(self, sku: str, paper: dict, layout: dict) -> bytes:
+        """一张 SKU 标签的 PNG，和真打同一个 render_label。"""
+        try:
+            r = requests.post(self._url + "/api/preview", json={"sku": sku, "paper": paper, "layout": layout}, timeout=60)
+        except requests.RequestException:
+            raise Offline from None
+        if r.status_code != 200:
+            raise Refused(f"{sku} 的预览图画不出来")
+        return r.content
+
     def tasks(self) -> dict:
         return self._ask("GET", "/api/tasks")
 
@@ -277,6 +303,16 @@ class Waiting:
         return sum(r["qty"] for r in self.rows)
 
 
+@dataclass
+class Menu:
+    """最近一次列给人选的选项，见 Desk._ask。"""
+
+    options: list
+    free: object
+    back: object
+    at: float = field(default_factory=time.time)
+
+
 class Desk:
     """对话。send_text(bot_id, 文字) 和 send_image(bot_id, PNG) 由外面给，测试里是假的。"""
 
@@ -286,6 +322,7 @@ class Desk:
         self._lock = threading.RLock()
         self._waiting: dict[str, list[Waiting]] = {}
         self._next: dict[str, int] = {}
+        self._menu: dict[str, Menu] = {}
 
     def report_interrupted(self) -> None:
         for job in self._store.interrupted():
@@ -306,12 +343,19 @@ class Desk:
             self._on_cancel(bot, m[1])
         elif m := _A4.match(text):
             self._on_a4(bot, m[1], sent_at)
+        elif m := _PAPER.match(text):
+            size = _SIZE.match(m[1])
+            self._guard(bot, self._on_paper, size and (float(size[1]), float(size[2])))
+        elif text in ("预览", "预览图", "看预览", "看预览图"):
+            self._guard(bot, self._on_preview)
+        elif _TEXT_ONLY.match(text) or _BARCODE.match(text):
+            self._guard(bot, self._on_text_only, bool(_TEXT_ONLY.match(text)))
         elif m := _DROP.match(text):
             self._on_edit(bot, int(m[1]), None)
         elif m := _EDIT.match(text):
             self._on_edit(bot, int(m[1]), m[2])
         else:
-            self._guard(bot, self._new_text, text)
+            self._guard(bot, lambda _: self._choose(bot, text, sent_at) or self._new_text(bot, text))
 
     def on_coming(self, bot: str, name: str | None) -> None:
         """图片或文件刚到，还没下载就先回一句：下载、识别、转成图片要几秒到几十秒。name 是文件名，截图是 None。"""
@@ -377,7 +421,7 @@ class Desk:
         self._add(bot, w)
         extra = [f"没认出这一行：{u}" for u in unparsed]
         extra += [f"没算进来（以前判过不是 SKU）：{r['sku']}" for r in rows if not r.get("selected", True)]
-        self._say(bot, self._describe(w, extra))
+        self._ask_rows(bot, w, extra)
 
     def _describe(self, w: Waiting, extra=()) -> str:
         if not w.rows:
@@ -399,13 +443,219 @@ class Desk:
         if w.sheet_total is not None:
             lines.append(f"和表格里的合计一致（{w.sheet_total}）" if w.sheet_total == w.count()
                          else f"⚠ 表格里的合计是 {w.sheet_total}，这里加起来是 {w.count()}，请核对")
-        lines.append(f"标签纸 {fmt(w.size)}，{'只印文字' if w.layout.get('text_only') else '条码加文字'}")
-        first = w.rows[0]
-        lines += ["", "没错就回复「打印」，不打就回复「取消」。", "有错可以先改，比如：",
-                  f"「改 1 {first['sku']} X{first['qty'] + 1}」= 第 1 行改成 {first['qty'] + 1} 张", "「删 1」= 第 1 行不打"]
-        if w.data:
-            lines.append("只想把这张截图打在一页 A4 上，回复「A4」。")
+        lines.append(f"标签纸 {fmt(w.size)}，{_layout_name(w.layout)}")
         return "\n".join(lines)
+
+    def _ask(self, bot: str, text: str, options=(), free=None, back=None) -> None:
+        """发一段话，后面列出编号的选项；人回一个数字就做那一项。只有最后一次列出的算数。
+
+        options 是 [(文字, 函数)]。free 收下人回的一行字（问份数、尺寸时用）。back 是「0 不改了」。"""
+        lines = [text, *(f"{i} {label}" for i, (label, _) in enumerate(options, 1))]
+        if back:
+            lines.append("0 不改了")
+        self._say(bot, "\n".join(lines))
+        with self._lock:
+            self._menu[bot] = Menu([fn for _, fn in options], free, back)
+
+    def _choose(self, bot: str, text: str, sent_at: float) -> bool:
+        """这句话是不是在回答上一次的选项。False = 不是，按新发来的内容处理。"""
+        with self._lock:
+            menu = self._menu.get(bot)
+        number = text.rstrip(".。、 ")
+        digits = number.isdecimal()
+        if menu is None or time.time() - menu.at > EXPIRE_SECONDS or not (digits or menu.free) or "\n" in text:
+            return False
+        if sent_at < menu.at:
+            if digits:
+                self._say(bot, "你这个数字是在我列出选项之前发的，不算数。看过之后再回一次。")
+            return digits
+        if digits and int(number) == 0 and menu.back:
+            menu.back()
+        elif menu.free:
+            menu.free(number if digits else text)
+        elif 1 <= int(number) <= len(menu.options):
+            menu.options[int(number) - 1]()
+        else:
+            self._say(bot, f"没有第 {number} 项，请回 1 到 {len(menu.options)}。")
+        return True
+
+    def _latest(self, bot: str, kind: str = "") -> Waiting | None:
+        with self._lock:
+            return next((w for w in reversed(self._live(bot)) if not kind or w.kind == kind), None)
+
+    def _change(self, bot: str, w: Waiting, **new) -> None:
+        """改一件待确认的东西，再整个给人看一遍。"""
+        with self._lock:
+            if w not in self._live(bot):
+                w = None
+            else:
+                for key, value in new.items():
+                    setattr(w, key, value)
+                w.at = time.time()
+        if w is None:
+            self._say(bot, "这一件已经不在等了，要打就重新发一次。")
+        else:
+            self._show_again(bot, w)
+
+    def _show_again(self, bot: str, w: Waiting) -> None:
+        if w.kind == "rows":
+            self._ask_rows(bot, w)
+        else:
+            self._ask_pdf(bot, w)
+
+    def _ask_rows(self, bot: str, w: Waiting, extra=()) -> None:
+        text = self._describe(w, extra)
+        if not w.rows:
+            self._ask(bot, text)
+            return
+        plain = bool(w.layout.get("text_only"))
+        text += "\n\n没错就回复「打印」，不打就回复「取消」。"
+        if w.data:
+            text += "\n只想把截图整张打在一页 A4 上，回复「A4」。"
+        self._ask(bot, text + "\n\n要看图或者改，回数字：", [
+            ("看预览图", lambda: self._preview(bot, w)),
+            ("换标签纸", lambda: self._ask_paper(bot, w)),
+            ("加上条码" if plain else "只印文字，不要条码", lambda: self._set_text_only(bot, w, not plain)),
+            ("改型号或张数", lambda: self._ask_which_row(bot, w, "改哪一行？回数字：", self._ask_new_row)),
+            ("去掉一行", lambda: self._ask_which_row(bot, w, "去掉哪一行？回数字：", self._drop))])
+
+    def _set_text_only(self, bot: str, w: Waiting, on: bool) -> None:
+        self._change(bot, w, layout=dict(w.layout, text_only=on))
+
+    def _ask_which_row(self, bot: str, w: Waiting, question: str, then) -> None:
+        self._ask(bot, question, [(f"{r['sku']} ×{r['qty']}", lambda i=i: then(bot, w, i)) for i, r in enumerate(w.rows, 1)],
+                  back=lambda: self._change(bot, w))
+
+    def _ask_new_row(self, bot: str, w: Waiting, row: int, before: str = "") -> None:
+        r = w.rows[row - 1]
+        self._ask(bot, f"{before}第 {row} 行现在是 {r['sku']} ×{r['qty']}。\n只改张数，回数字，比如 5\n"
+                       "改型号，回型号，比如 US-PRO-06，或者 US-PRO-06 X5",
+                  free=lambda text: self._new_row(bot, w, row, text), back=lambda: self._change(bot, w))
+
+    def _new_row(self, bot: str, w: Waiting, row: int, text: str) -> None:
+        if not text.isdecimal():
+            self._replace(bot, w, row, text)
+        elif int(text) > MAX_QTY:
+            self._ask_new_row(bot, w, row, f"一行最多 {MAX_QTY} 张。")
+        else:
+            rows = list(w.rows)
+            rows[row - 1] = dict(rows[row - 1], qty=int(text), qty_detected=True)
+            self._change(bot, w, rows=rows)
+
+    def _drop(self, bot: str, w: Waiting, row: int) -> None:
+        self._change(bot, w, rows=w.rows[:row - 1] + w.rows[row:])
+        if not w.rows and not w.data:
+            with self._lock:
+                self._waiting[bot] = [x for x in self._live(bot) if x is not w]
+
+    def _on_paper(self, bot: str, size: tuple[float, float] | None) -> None:
+        w = self._latest(bot)
+        if w is None:
+            self._say(bot, "先把要打的清单、截图或 PDF 发给我，看到内容后再选标签纸。")
+        elif size:
+            self._set_paper(bot, w, size)
+        else:
+            self._ask_paper(bot, w)
+
+    def _on_preview(self, bot: str) -> None:
+        w = self._latest(bot)
+        if w is None:
+            self._say(bot, "先把要打的清单、截图或 PDF 发给我，我再画预览图。")
+        else:
+            self._preview(bot, w)
+
+    def _preview(self, bot: str, w: Waiting) -> None:
+        """把要打的标签画成图发过去，再问一遍。图上的编号就是清单的行号、PDF 的页码。"""
+        self._say(bot, "正在画预览图，好了马上发给你。")
+        if w.kind == "rows":
+            shown = w.rows[:PREVIEW_ROWS]
+            pictures = [self._printer.label(r["sku"], w.paper, w.layout) for r in shown]
+            note = f"图里只有前 {PREVIEW_ROWS} 行。" if len(w.rows) > PREVIEW_ROWS else ""
+        else:
+            pictures, note = _pictures(self._printer.pages(w.title, w.data, w.size)), ""
+        try:
+            for sheet in contact_sheets(pictures):
+                self._show(bot, sheet)
+        except wechat.WeChatError as exc:
+            print(f"[bot] preview not sent: {exc}")
+            self._say(bot, "预览图发不出来。东西还在等你确认，过一会儿再回复「预览」试试。")
+            return
+        if note:
+            self._say(bot, note)
+        self._change(bot, w)
+
+    def _on_text_only(self, bot: str, on: bool) -> None:
+        w = self._latest(bot, "rows")
+        if w is None:
+            self._say(bot, "先把 SKU 清单或截图发给我，看到内容后再选。PDF 照原样打，没有这一项。")
+        else:
+            self._set_text_only(bot, w, on)
+
+    def _ask_paper(self, bot: str, w: Waiting) -> None:
+        inside = tuple((self._printer.tasks().get("expect") or {}).get("size") or ())
+        options = []
+        for size in SIZES:
+            notes = [n for n, yes in (("现在选的", size == w.size), ("机器里现在应该是这种", size == inside)) if yes]
+            options.append((f"{size[0]:g}×{size[1]:g}" + (f"（{'，'.join(notes)}）" if notes else ""),
+                            lambda size=size: self._set_paper(bot, w, size)))
+        options.append(("别的尺寸", lambda: self._ask_size(bot, w)))
+        self._ask(bot, f"[{w.no}] 用哪种标签纸？回数字：", options, back=lambda: self._change(bot, w))
+
+    def _ask_size(self, bot: str, w: Waiting, before: str = "") -> None:
+        def got(text):
+            m = _SIZE.match(text)
+            if m:
+                self._set_paper(bot, w, (float(m[1]), float(m[2])))
+            else:
+                self._ask_size(bot, w, "没看懂。")
+
+        self._ask(bot, f"{before}标签多大？回宽×高，单位 mm，比如 80×40", free=got, back=lambda: self._change(bot, w))
+
+    def _set_paper(self, bot: str, w: Waiting, asked: tuple[float, float]) -> None:
+        size = label_size(*asked)
+        if size is None or min(size) < MIN_MM or max(size) > MAX_MM:
+            self._ask_size(bot, w, f"标签机打不了 {fmt(asked)}：短边 {MIN_MM:g} 到 {HEAD_MM:g} mm，长边不超过 {MAX_MM:g} mm。\n")
+            return
+        if w.kind == "rows":
+            self._change(bot, w, size=size, paper=_paper(size), change_paper=False)
+            return
+        label = self._printer.settings()["label"]
+        if not label:
+            raise Refused("找不到标签机，USB 线插好了吗")
+        self._say(bot, f"正在按 {fmt(size)} 重出样张，好了发给你确认。")
+        info = self._printer.pages(w.title, w.data, size)
+        if self._show_pages(bot, w.title, info):
+            self._change(bot, w, size=size, printer=label, change_paper=False)
+
+    def _show_pages(self, bot: str, name: str, info: dict) -> bool:
+        """把每页的图发出去。False = 没发成，已经告诉人了。"""
+        try:
+            for sheet in contact_sheets(_pictures(info)):
+                self._show(bot, sheet)
+        except wechat.WeChatError as exc:
+            print(f"[bot] preview not sent: {exc}")
+            self._say(bot, f"「{name}」的预览图发不出来，没法给你确认，这次不算。请再发一次。")
+            return False
+        return True
+
+    def _ask_pdf(self, bot: str, w: Waiting) -> None:
+        lines = [f"[{w.no}] {w.title}：{w.pages} 页，每页 {w.copies} 份",
+                 f"打在标签纸 {fmt(w.size)} 上，上面的图就是印出来的样子" if w.size else "打在 A4 打印机上，见上面的图"]
+        if w.pages > PREVIEW_PAGES:
+            lines.append(f"⚠ 图里只有前 {PREVIEW_PAGES} 页，后面 {w.pages - PREVIEW_PAGES} 页没有给你看")
+        lines += ["", "没错就回复「打印」，不打就回复「取消」。", "", "要改就回数字："]
+        self._ask(bot, "\n".join(lines), [
+            ("换标签纸" if w.size else "改打在标签纸上", lambda: self._ask_paper(bot, w)),
+            ("改份数", lambda: self._ask_copies(bot, w))])
+
+    def _ask_copies(self, bot: str, w: Waiting, before: str = "") -> None:
+        def got(text):
+            if text.isdecimal() and 1 <= int(text) <= MAX_COPIES:
+                self._change(bot, w, copies=int(text))
+            else:
+                self._ask_copies(bot, w, "没看懂。" if not text.isdecimal() else "太多了。")
+
+        self._ask(bot, f"{before}每页打几份？回数字，1 到 {MAX_COPIES}", free=got, back=lambda: self._change(bot, w))
 
     def _new_pdf(self, bot: str, name: str, data: bytes) -> None:
         s = self._printer.settings()
@@ -416,26 +666,14 @@ class Desk:
             raise Refused("找不到标签机，USB 线插好了吗" if size else "找不到 A4 打印机")
         if size:
             info = self._printer.pages(name, data, size)
-        pictures = [base64.b64decode(p.split(",", 1)[1]) for p in info["previews"]]
-        try:
-            for sheet in contact_sheets(pictures):
-                self._show(bot, sheet)
-        except wechat.WeChatError as exc:
-            print(f"[bot] preview not sent: {exc}")
-            self._say(bot, f"「{name}」的预览图发不出来，没法给你确认，所以没有排进来。请再发一次。")
+        if not self._show_pages(bot, name, info):
             return
         w = Waiting(self._number(bot), "pdf", name, printer, size, data=data, pages=info["pages"])
         self._add(bot, w)
-        lines = [f"[{w.no}] {name}：{w.pages} 页，每页 1 份",
-                 f"打在标签纸 {fmt(size)} 上，上面的图就是印出来的样子" if size else "打在 A4 打印机上，见上面的图"]
-        if w.pages > len(pictures):
-            lines.append(f"⚠ 图里只有前 {len(pictures)} 页，后面 {w.pages - len(pictures)} 页没有给你看")
-        lines.append("回复「打印」出纸，要 3 份就回「打印 3份」，「取消」不打")
-        self._say(bot, "\n".join(lines))
+        self._ask_pdf(bot, w)
 
     def _on_edit(self, bot: str, row: int, new: str | None) -> None:
-        with self._lock:
-            w = next((w for w in reversed(self._live(bot)) if w.kind == "rows"), None)
+        w = self._latest(bot, "rows")
         if w is None:
             self._say(bot, "现在没有等着确认的清单。")
             return
@@ -443,36 +681,27 @@ class Desk:
             self._say(bot, f"[{w.no}] 只有 {len(w.rows)} 行，没有第 {row} 行。")
             return
         if new is None:
-            with self._lock:
-                w.rows.pop(row - 1)
-                w.at = time.time()
-                if not w.rows and not w.data:
-                    self._waiting[bot].remove(w)
-            self._say(bot, self._describe(w))
-            return
-        self._guard(bot, self._replace, w, row, new)
+            self._drop(bot, w, row)
+        else:
+            self._guard(bot, self._replace, w, row, new)
 
     def _replace(self, bot: str, w: Waiting, row: int, new: str) -> None:
         got = self._printer.text(new)["rows"]
         if len(got) != 1:
-            self._say(bot, f"没看懂第 {row} 行要改成什么。比如「改 {row} US-PRO-06 X2」= 第 {row} 行改成 US-PRO-06，2 张。")
+            self._ask_new_row(bot, w, row, "没看懂要改成什么。")
             return
         old = w.rows[row - 1]
-        fixed = dict(got[0], qty=got[0]["qty"] if got[0]["qty_detected"] else old["qty"], qty_detected=True,
-                     origin=old.get("origin", ""))
-        with self._lock:
-            w.rows[row - 1] = fixed
-            w.at = time.time()
-        self._say(bot, self._describe(w))
-        if fixed["origin"] and fixed["origin"] != fixed["sku"]:
+        fixed = dict(got[0], qty=got[0]["qty"] if got[0]["qty_detected"] else old["qty"], qty_detected=True)
+        wrong, fixed["origin"] = old.get("origin", ""), fixed["sku"] if old.get("origin") else ""
+        self._change(bot, w, rows=w.rows[:row - 1] + [fixed] + w.rows[row:])
+        if wrong and wrong != fixed["sku"]:
             try:
-                self._printer.learn_fix(fixed["origin"], fixed["sku"])
+                self._printer.learn_fix(wrong, fixed["sku"])
             except (Offline, Refused) as exc:
                 print(f"[bot] fix not learned: {type(exc).__name__}")
-            fixed["origin"] = fixed["sku"]
 
     def _pick(self, bot: str, no: str | None, verb: str, sent_at: float | None = None,
-              ready=lambda w: True) -> Waiting | None:
+              ready=lambda w: True, copies: int | None = None) -> Waiting | None:
         """找出人说的是哪一件，拿走它；说不清就问，回 None。拿走之后第二句「打印」就找不到它了。"""
         with self._lock:
             live = [w for w in self._live(bot) if ready(w)]
@@ -485,16 +714,18 @@ class Desk:
             self._say(bot, f"你这句「{verb}」是在我发出 [{chosen[0].no}] 的内容之前发的，没有打。看过之后再回复一次「{verb}」。")
         elif not live:
             self._say(bot, "现在没有等着确认的东西。超过 30 分钟的要重新发一次。")
-        elif no is not None:
-            self._say(bot, f"没有 [{no}]。现在等着的是：\n" + "\n".join(f"[{w.no}] {w.title}" for w in live))
         else:
-            self._say(bot, "有好几件在等，要哪一件？\n" + "\n".join(f"[{w.no}] {w.title}" for w in live)
-                      + f"\n回复时带上编号，比如「{verb} {live[0].no}」" + ("，或者「全部打印」。" if verb == "打印" else "。"))
+            again = f" {copies}份" if copies else ""
+            options = [(f"{w.title}，" + (f"{w.count()} 张" if w.kind == "rows" else f"{w.pages} 页") + f" [{w.no}]",
+                        lambda no=w.no: self.on_text(bot, f"{verb} {no}{again}")) for w in live]
+            if verb == "打印" and not again and len(live) > 1:
+                options.append(("全部打印", lambda: self.on_text(bot, "全部打印")))
+            self._ask(bot, (f"没有 [{no}]。" if no else "有好几件在等，") + f"「{verb}」哪一件？回数字：", options)
         return None
 
     def _on_print(self, bot: str, no, copies: int | None, paper_changed: bool, sent_at: float) -> None:
         w = self._pick(bot, no, "已换" if paper_changed else "打印", sent_at,
-                       (lambda w: w.change_paper) if paper_changed else (lambda w: True))
+                       (lambda w: w.change_paper) if paper_changed else (lambda w: True), copies)
         if w is not None:
             self._start(bot, w, copies, paper_changed)
 
@@ -545,7 +776,8 @@ class Desk:
             w.copies = copies
         elif copies is not None and copies != 1:
             self._add(bot, w)
-            self._say(bot, "清单不能按份打，张数在每一行里。比如「改 1 US-PRO-06 X2」= 第 1 行改成 US-PRO-06，2 张。")
+            self._say(bot, "没有打：清单不能按份打，张数在每一行里。")
+            self._show_again(bot, w)
             return
         n = w.copies
         confirmed = w.size if paper_changed else None
@@ -598,9 +830,10 @@ class Desk:
             w.change_paper = True
             self._add(bot, w)
             last = res["mismatch"].get("expected")
-            self._say(bot, f"[{w.no}] 要用 {fmt(w.size)} 的标签纸，"
+            self._ask(bot, f"[{w.no}] 要用 {fmt(w.size)} 的标签纸，"
                       + (f"机器里现在应该是 {fmt(last)}。" if last else "机器里现在装的是哪种纸不确定。")
-                      + "\n看过机器、确认装的是对的纸之后，回复「已换」就打；「取消」不打。")
+                      + "\n看过机器、确认装的是对的纸之后，回复「已换」就打；「取消」不打。\n\n不想换纸就回数字：",
+                      [("改用别的标签纸", lambda: self._ask_paper(bot, w))])
         elif res.get("ok"):
             self._store.job_end(job, "done")
             done(res)
