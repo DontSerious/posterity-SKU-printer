@@ -286,7 +286,7 @@ def test_screenshot_rows_are_marked_and_checked_against_the_total(chat, monkeypa
     read(monkeypatch, row("US-PRO-06", 2), row("EU-PRO-01", 1, low_confidence=True), row("EU-PRO-02", 1, qty_detected=False),
          row("A3-DW-AUR", 3, suggestion="A3-DW-AVR"), row("AIR-SEA", 1, selected=False), total=7)
     lines = chat.send_screenshot().split("\n")
-    line = {n: next(t for t in lines if t.startswith(f"{n}. ")) for n in (1, 2, 3, 4)}
+    line = {n: next(t for t in lines if t.startswith(f"第{n}行 ")) for n in (1, 2, 3, 4)}
     assert "⚠" not in line[1]
     assert all("⚠" in line[n] for n in (2, 3, 4))
     assert "A3-DW-AVR" in line[4]
@@ -320,7 +320,7 @@ def test_every_picture_and_file_is_acknowledged_before_the_slow_work(chat, store
 def test_correct_and_drop_a_row(chat, dev, monkeypatch):
     read(monkeypatch, row("US-PRO-O6", 2), row("EU-PRO-01", 5), row("EU-PRO-02", 1))
     chat.send_screenshot()
-    assert "1. US-PRO-06 ×4" in chat.say("改 1 US-PRO-06 X4")
+    assert "第1行 US-PRO-06 ×4" in chat.say("改 1 US-PRO-06 X4")
     reply = chat.say("删 2")
     assert "EU-PRO-01" not in reply and "2 行，共 5 张" in reply
     assert learned.snapshot()["fixes"]
@@ -331,7 +331,7 @@ def test_correct_and_drop_a_row(chat, dev, monkeypatch):
 def test_correcting_only_the_sku_keeps_the_quantity(chat, monkeypatch):
     read(monkeypatch, row("US-PRO-O6", 3))
     chat.send_screenshot()
-    assert "1. US-PRO-06 ×3" in chat.say("改 1 US-PRO-06")
+    assert "第1行 US-PRO-06 ×3" in chat.say("改 1 US-PRO-06")
 
 
 def test_a4_prints_the_screenshot_once_and_no_labels(chat, dev, a4, monkeypatch):
@@ -355,7 +355,7 @@ def test_which_printer_and_paper_a_page_goes_to(page, size):
 
 def test_pdf_is_shown_as_a_picture_before_the_question(chat, wx, dev):
     reply = chat.send_file("labels.pdf", pdf(99.8, 99.8, pages=2))
-    assert "收到「labels.pdf」" in wx.sent[0] and isinstance(wx.sent[1], bytes) and "回复「打印」" in wx.sent[2]
+    assert "收到「labels.pdf」" in wx.sent[0] and isinstance(wx.sent[1], bytes) and "1 打印" in wx.sent[2]
     assert "2 页" in reply and "100×100" in reply
     time.sleep(0.1)
     assert dev.written == []
@@ -430,7 +430,7 @@ def test_changed_paper_needs_its_own_confirmation(chat, dev):
     assert len(dev.labels()) == 1
     chat.wx.sent.clear()
     chat.say("打印")
-    chat.hears("回复「已换」")
+    chat.hears("纸已经装对了")
     assert len(dev.labels()) == 1
     chat.say("已换")
     chat.hears("2 张标签已发给标签机")
@@ -454,12 +454,12 @@ def test_the_web_pages_settings_stay_as_they_were(chat, url, dev, tmp_path):
     before = {"printer": "LABEL", "paper": {"mode": "custom", "paper_id": 256, "width_mm": 60.0, "height_mm": 30.0},
               "layout": {"text_only": True}}
     (tmp_path / "config.json").write_text(json.dumps(before))
-    assert "只印文字" in chat.say("US-PRO-06 X1")
+    assert "mm，只打文字" in chat.say("US-PRO-06 X1")
     chat.say("打印")
     chat.hears("1 张标签已发给标签机")
     chat.send_file("labels.pdf", pdf(100, 100))
     chat.say("打印")
-    chat.hears("回复「已换」")
+    chat.hears("纸已经装对了")
     chat.say("已换")
     wait_for(lambda: len(dev.labels()) == 2)
     assert json.loads((tmp_path / "config.json").read_text()) == before
@@ -483,7 +483,7 @@ def test_changing_the_paper_goes_by_numbers(chat, dev):
     assert "标签纸 90×50" in chat.say("2")
     assert len(dev.labels()) == 1
     chat.say("打印")
-    chat.hears("回复「已换」")
+    chat.hears("纸已经装对了")
     chat.say("已换")
     wait_for(lambda: len(dev.labels()) == 2)
     assert last_size() == [90.0, 50.0]
@@ -496,7 +496,7 @@ def test_preview_of_a_list_is_what_the_printer_gets(chat, url, wx, dev, monkeypa
     monkeypatch.setattr(bot.Printer, "label", lambda *a: drawn.append(real(*a)) or drawn[-1])
     reply = chat.say("US-PRO-06 X1\nEU-PRO-01 X1")
     reply = pick(chat, reply, "看预览图")
-    assert len(wx.pictures()) == 1 and "正在画预览图" in reply and "回复「打印」" in reply
+    assert len(wx.pictures()) == 1 and "正在画预览图" in reply and "1 打印" in reply
     assert dev.written == []
     chat.say("打印")
     chat.hears("2 张标签已发给标签机")
@@ -508,19 +508,21 @@ def test_preview_of_a_list_is_what_the_printer_gets(chat, url, wx, dev, monkeypa
 def test_asking_for_a_preview_by_word_also_works_for_a_pdf(chat, wx):
     assert "先把要打的" in chat.say("预览")
     chat.send_file("labels.pdf", pdf(60, 30))
-    assert "回复「打印」" in chat.say("预览")
+    assert "1 打印" in chat.say("预览")
     assert len(wx.pictures()) == 2 and wx.pictures()[0] == wx.pictures()[1]
 
 
 def test_text_only_and_barcode_by_number(chat, monkeypatch):
+    """The developer, 2026-12-28: put text only into the list of numbers."""
     layouts, real = [], printing.print_labels
     monkeypatch.setattr(printing, "print_labels", lambda *a, **kw: layouts.append(a[3]) or real(*a, **kw))
     reply = chat.say("US-PRO-06 X1")
-    assert "条码加文字" in reply
-    reply = pick(chat, reply, "只印文字")
-    assert "标签纸 60×30 mm，只印文字" in reply
-    assert "条码加文字" in pick(chat, reply, "加上条码")
-    assert "只印文字\n" in chat.say("只打印文字")
+    assert "标签纸 60×30 mm，条码加文字" in reply and "条码加文字（现在就是）" in reply
+    reply = pick(chat, reply, "只打文字")
+    assert "标签纸 60×30 mm，只打文字" in reply and "只打文字（现在就是）" in reply
+    reply = pick(chat, reply, "条码加文字")
+    assert "标签纸 60×30 mm，条码加文字" in reply
+    assert "mm，只打文字" in chat.say("只打印文字")
     chat.say("打印")
     chat.hears("1 张标签已发给标签机")
     assert layouts[0]["text_only"] is True
@@ -532,10 +534,10 @@ def test_change_a_row_by_number(chat):
     assert "1 US-PRO-06 ×2" in rows and "2 EU-PRO-01 ×1" in rows
     assert "EU-PRO-01 ×1" in chat.say("2")
     reply = chat.say("5")
-    assert "2. EU-PRO-01 ×5" in reply and "共 7 张" in reply
+    assert "第2行 EU-PRO-01 ×5" in reply and "共 7 张" in reply
     pick(chat, reply, "改 SKU 或张数")
     chat.say("1")
-    assert "1. US-PRO-07 ×2" in chat.say("US-PRO-07")
+    assert "第1行 US-PRO-07 ×2" in chat.say("US-PRO-07")
 
 
 def test_drop_a_row_by_number_or_leave_it(chat):
@@ -547,8 +549,8 @@ def test_drop_a_row_by_number_or_leave_it(chat):
     assert "1 行，共 1 张" in chat.say("1")
 
 
-def test_a_number_alone_never_prints(chat, dev):
-    for number in "012345":
+def test_no_other_number_prints(chat, dev):
+    for number in "0234567":
         chat.say("US-PRO-06 X1")
         chat.say(number)
         chat.say("取消")
@@ -556,13 +558,43 @@ def test_a_number_alone_never_prints(chat, dev):
     assert dev.written == []
 
 
-def test_a_number_sent_before_the_list_does_not_count(chat):
+def test_one_prints_the_list_it_was_shown_with_and_only_once(chat, dev):
+    """The developer, 2026-12-28: use 1 to print; cancelling has no point."""
+    chat.say("US-PRO-06 X5")
+    reply = chat.say("EU-PRO-01 X1")
+    assert re.search("^1 打印$", reply, re.M) and "取消" not in reply
+    assert dev.written == []
+    chat.say("1")
+    chat.hears("[2] 文字清单：1 张标签已发给标签机")
+    chat.say("1")
+    time.sleep(0.1)
+    assert len(dev.labels()) == 1
+
+
+def test_paper_change_and_a4_by_number(chat, dev, a4, monkeypatch):
+    chat.say("US-PRO-06 X1")
+    chat.say("1")
+    chat.hears("1 张标签已发给标签机")
+    chat.send_file("labels.pdf", pdf(100, 150))
+    chat.say("1")
+    chat.hears("1 纸已经装对了，打印")
+    chat.say("1")
+    wait_for(lambda: len(dev.labels()) == 2)
+    read(monkeypatch, row("US-PRO-06", 2))
+    pick(chat, chat.send_screenshot(b"the picture"), "A4")
+    wait_for(lambda: a4 == [("sheet", b"the picture", 1)])
+    assert len(dev.labels()) == 2
+
+
+def test_a_number_sent_before_the_list_does_not_count(chat, dev):
     early = time.time()
     time.sleep(0.02)
     chat.say("US-PRO-06 X1")
     chat.say("换纸")
     assert "不算数" in chat.say("2", at=early)
     assert "标签纸 90×50" in chat.say("2")
+    assert "不算数" in chat.say("1", at=early)
+    assert dev.written == []
 
 
 @pytest.mark.parametrize("words, size", [("80×40", "80×40"), ("100x100", "100×100"), ("100*150mm", "100×150"), ("50 X 90", "90×50")])

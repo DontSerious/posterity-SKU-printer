@@ -1,4 +1,4 @@
-"""微信打印机器人：在微信里发截图、SKU 清单或 PDF，回复「打印」才出纸。
+"""微信打印机器人：在微信里发截图、SKU 清单或 PDF，选了「打印」才出纸。
 
 规格是 DontSerious/posterity-SKU-printer#6，决定在 docs/adr/0003。用法和部署在 README「微信机器人」。
 
@@ -49,7 +49,7 @@ RETRY_EXPIRED_SECONDS = 3600
 CODE_SECONDS = 180
 
 HELP = ("发给我这三样之一：\n· 订单截图\n· SKU 清单，一行一个，比如 US-PRO-06 X2\n· PDF\n"
-        "我会先把要打的内容发给你看，你回复「打印」才出纸。\n要看预览图、换标签纸、只印文字、改张数，我会列出来，你回数字选。")
+        "我会先把要打的内容发给你看，再列出能做的事，你回数字选。选了「打印」才出纸。")
 
 _PRINT = re.compile(r"^打印\s*#?(?:(\d+)(?!\d|\s*份))?\s*(?:(\d+)\s*份)?$")
 _CANCEL = re.compile(r"^取消\s*#?(\d+)?$")
@@ -95,7 +95,7 @@ def fmt(size) -> str:
 
 
 def _layout_name(layout: dict) -> str:
-    return "只印文字" if layout.get("text_only") else "条码加文字"
+    return "只打文字" if layout.get("text_only") else "条码加文字"
 
 
 def _pictures(info: dict) -> list[bytes]:
@@ -425,8 +425,7 @@ class Desk:
 
     def _describe(self, w: Waiting, extra=()) -> str:
         if not w.rows:
-            tail = "回复「A4」可以把整张截图打在一页 A4 上。" if w.data else "没有可打的行了。"
-            return "\n".join([f"[{w.no}] {w.title}里没有 SKU。", *extra, tail])
+            return "\n".join([f"[{w.no}] {w.title}里没有可打的 SKU。", *extra])
         lines = [f"[{w.no}] {w.title}：{len(w.rows)} 行，共 {w.count()} 张"]
         for i, r in enumerate(w.rows, 1):
             notes = []
@@ -438,7 +437,7 @@ class Desk:
                 notes.append(f"也可能是 {r['suggestion']}")
             if r.get("corrected_from"):
                 notes.append(f"从 {r['corrected_from']} 改正")
-            lines.append(f"{i}. {r['sku']} ×{r['qty']}" + (f"  ⚠ {'；'.join(notes)}" if notes else ""))
+            lines.append(f"第{i}行 {r['sku']} ×{r['qty']}" + (f"  ⚠ {'；'.join(notes)}" if notes else ""))
         lines += extra
         if w.sheet_total is not None:
             lines.append(f"和表格里的合计一致（{w.sheet_total}）" if w.sheet_total == w.count()
@@ -505,19 +504,19 @@ class Desk:
 
     def _ask_rows(self, bot: str, w: Waiting, extra=()) -> None:
         text = self._describe(w, extra)
+        a4 = [("不打标签，把截图整张打在一页 A4 上", lambda: self.on_text(bot, f"A4 {w.no}"))] if w.data else []
         if not w.rows:
-            self._ask(bot, text)
+            self._ask(bot, text + ("\n\n回数字：" if a4 else ""), a4)
             return
         plain = bool(w.layout.get("text_only"))
-        text += "\n\n没错就回复「打印」，不打就回复「取消」。"
-        if w.data:
-            text += "\n只想把截图整张打在一页 A4 上，回复「A4」。"
-        self._ask(bot, text + "\n\n要看图或者改，回数字：", [
+        self._ask(bot, text + "\n\n回数字：", [
+            ("打印", lambda: self.on_text(bot, f"打印 {w.no}")),
             ("看预览图", lambda: self._preview(bot, w)),
             ("换标签纸", lambda: self._ask_paper(bot, w)),
-            ("加上条码" if plain else "只印文字，不要条码", lambda: self._set_text_only(bot, w, not plain)),
+            ("只打文字" + ("（现在就是）" if plain else ""), lambda: self._set_text_only(bot, w, True)),
+            ("条码加文字" + ("" if plain else "（现在就是）"), lambda: self._set_text_only(bot, w, False)),
             ("改 SKU 或张数（某一行认错了）", lambda: self._ask_which_row(bot, w, "改哪一行？回数字：", self._ask_new_row)),
-            ("去掉一行，不打它", lambda: self._ask_which_row(bot, w, "去掉哪一行？回数字：", self._drop))])
+            ("去掉一行，不打它", lambda: self._ask_which_row(bot, w, "去掉哪一行？回数字：", self._drop)), *a4])
 
     def _set_text_only(self, bot: str, w: Waiting, on: bool) -> None:
         self._change(bot, w, layout=dict(w.layout, text_only=on))
@@ -643,8 +642,9 @@ class Desk:
                  f"打在标签纸 {fmt(w.size)} 上，上面的图就是印出来的样子" if w.size else "打在 A4 打印机上，见上面的图"]
         if w.pages > PREVIEW_PAGES:
             lines.append(f"⚠ 图里只有前 {PREVIEW_PAGES} 页，后面 {w.pages - PREVIEW_PAGES} 页没有给你看")
-        lines += ["", "没错就回复「打印」，不打就回复「取消」。", "", "要改就回数字："]
+        lines += ["", "回数字："]
         self._ask(bot, "\n".join(lines), [
+            ("打印", lambda: self.on_text(bot, f"打印 {w.no}")),
             ("换标签纸" if w.size else "改打在标签纸上", lambda: self._ask_paper(bot, w)),
             ("改份数", lambda: self._ask_copies(bot, w))])
 
@@ -832,8 +832,9 @@ class Desk:
             last = res["mismatch"].get("expected")
             self._ask(bot, f"[{w.no}] 要用 {fmt(w.size)} 的标签纸，"
                       + (f"机器里现在应该是 {fmt(last)}。" if last else "机器里现在装的是哪种纸不确定。")
-                      + "\n看过机器、确认装的是对的纸之后，回复「已换」就打；「取消」不打。\n\n不想换纸就回数字：",
-                      [("改用别的标签纸", lambda: self._ask_paper(bot, w))])
+                      + "\n先看一眼机器里装的纸。回数字：",
+                      [("纸已经装对了，打印", lambda: self.on_text(bot, f"已换 {w.no}")),
+                       ("改用别的标签纸", lambda: self._ask_paper(bot, w))])
         elif res.get("ok"):
             self._store.job_end(job, "done")
             done(res)
