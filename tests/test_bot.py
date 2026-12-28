@@ -338,7 +338,7 @@ def test_a4_prints_the_screenshot_once_and_no_labels(chat, dev, a4, monkeypatch)
     read(monkeypatch)
     chat.send_screenshot(b"the picture")
     chat.say("A4")
-    chat.hears("A4 打印机")
+    chat.hears("截图已交给 A4 打印机")
     assert a4 == [("sheet", b"the picture", 1)] and dev.written == []
     assert "没有等着的截图" in chat.say("A4")
     assert len(a4) == 1
@@ -571,7 +571,7 @@ def test_one_prints_the_list_it_was_shown_with_and_only_once(chat, dev):
     assert len(dev.labels()) == 1
 
 
-def test_paper_change_and_a4_by_number(chat, dev, a4, monkeypatch):
+def test_paper_change_and_a_picture_without_sku_by_number(chat, dev, a4, monkeypatch):
     chat.say("US-PRO-06 X1")
     chat.say("1")
     chat.hears("1 张标签已发给标签机")
@@ -580,10 +580,26 @@ def test_paper_change_and_a4_by_number(chat, dev, a4, monkeypatch):
     chat.hears("1 纸已经装对了，打印")
     chat.say("1")
     wait_for(lambda: len(dev.labels()) == 2)
-    read(monkeypatch, row("US-PRO-06", 2))
-    pick(chat, chat.send_screenshot(b"the picture"), "A4")
-    wait_for(lambda: a4 == [("sheet", b"the picture", 1)])
+    read(monkeypatch)
+    pick(chat, chat.send_screenshot(b"no sku in it"), "A4")
+    wait_for(lambda: a4 == [("sheet", b"no sku in it", 1)])
     assert len(dev.labels()) == 2
+
+
+def test_labels_and_the_a4_sheet_together(chat, dev, a4, monkeypatch):
+    """The developer, 2026-12-28: drop the A4-only entry, add one that prints the A4 sheet at the same time."""
+    chat.send_file("labels.pdf", pdf(100, 150))
+    chat.say("1")
+    chat.hears("1 张标签已发给标签机")
+    read(monkeypatch, row("US-PRO-06", 2))
+    reply = chat.send_screenshot(b"the picture")
+    assert reply.count("A4") == 1
+    pick(chat, reply, "打印，同时打印 A4 纸")
+    chat.hears("纸已经装对了")
+    chat.say("1")
+    chat.hears("2 张标签已发给标签机")
+    assert len(dev.labels()) == 3 and a4 == [("sheet", b"the picture", 1)]
+    assert "没有等着确认" in chat.say("打印")
 
 
 def test_a_number_sent_before_the_list_does_not_count(chat, dev):

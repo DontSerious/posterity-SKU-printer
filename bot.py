@@ -506,10 +506,11 @@ class Desk:
 
     def _ask_rows(self, bot: str, w: Waiting, extra=()) -> None:
         text = self._describe(w, extra)
-        a4 = [("不打标签，把截图整张打在一页 A4 上", lambda: self.on_text(bot, f"A4 {w.no}"))] if w.data else []
         if not w.rows:
-            self._ask(bot, text + ("\n\n回数字：" if a4 else ""), a4)
+            only = [("把截图打在一页 A4 纸上", lambda: self.on_text(bot, f"A4 {w.no}"))] if w.data else []
+            self._ask(bot, text + ("\n\n回数字：" if only else ""), only)
             return
+        a4 = [("打印，同时打印 A4 纸", lambda: self._print_with_a4(bot, w))] if w.data else []
         plain = bool(w.layout.get("text_only"))
         self._ask(bot, text + "\n\n回数字：", [
             ("打印", lambda: self.on_text(bot, f"打印 {w.no}")),
@@ -771,8 +772,17 @@ class Desk:
             return
         w = self._pick(bot, no, "A4", sent_at, shot)
         if w is not None:
-            self._launch(bot, f"{w.title} [{w.no}] 整张", lambda: self._printer.print_sheet(w.data),
-                         lambda res: self._say(bot, f"[{w.no}] 截图整张已交给 A4 打印机，标签没有打。"), w)
+            self._print_a4(bot, w)
+
+    def _print_a4(self, bot: str, w: Waiting) -> bool:
+        return self._launch(bot, f"{w.title} [{w.no}] A4", lambda: self._printer.print_sheet(w.data),
+                            lambda res: self._say(bot, f"[{w.no}] 截图已交给 A4 打印机。"), w, a4=True)
+
+    def _print_with_a4(self, bot: str, w: Waiting) -> None:
+        """标签和 A4 各打各的：标签要先换纸时，A4 已经打了，不会再打第二遍。"""
+        w = self._pick(bot, str(w.no), "打印")
+        if w is not None and self._print_a4(bot, w):
+            self._start(bot, w, None, False)
 
     def _start(self, bot: str, w: Waiting, copies: int | None, paper_changed: bool) -> None:
         if w.kind == "rows" and not w.rows:
@@ -804,19 +814,20 @@ class Desk:
             what = f"{res['printed']} 张标签已发给标签机" if w.size else f"{w.pages} 页 × {n} 份已交给 A4 打印机"
             self._say(bot, f"[{w.no}] {w.title}：{what}。")
 
-        self._launch(bot, f"{w.title} [{w.no}]", go, done, w)
+        self._launch(bot, f"{w.title} [{w.no}]", go, done, w, a4=not w.size)
 
-    def _launch(self, bot: str, title: str, go, done, w: Waiting | None) -> None:
-        """先看打印服务在不在，再另开线程去打。w 是没打成时要放回去等着的那件。"""
+    def _launch(self, bot: str, title: str, go, done, w: Waiting, a4: bool = False) -> bool:
+        """先看打印服务在不在，再另开线程去打。w 是没打成时要放回去等着的那件。False = 没交出去。"""
         try:
             queue = self._printer.tasks()
         except (Offline, Refused):
-            if w:
-                self._add(bot, w)
+            self._add(bot, w)
             self._say(bot, "打印服务连不上，这一单没有交出去。过一会儿再回复一次。")
-            return
+            return False
         ahead = len(queue.get("tasks") or [])
-        if queue.get("paused"):
+        if a4:
+            self._say(bot, "收到，正在交给 A4 打印机。")
+        elif queue.get("paused"):
             self._say(bot, "标签机的队列暂停着，要有人在打印网页上点「继续」才会往下打。这一单先排着。")
         elif ahead:
             self._say(bot, f"收到，前面还有 {ahead} 单，轮到了就打。")
@@ -824,6 +835,7 @@ class Desk:
             self._say(bot, "收到，正在交给打印机。")
         job = self._store.job_start(bot, title)
         threading.Thread(target=self._work, args=(bot, title, job, go, done, w), daemon=True, name="print").start()
+        return True
 
     def _work(self, bot, title, job, go, done, w) -> None:
         try:
@@ -837,7 +849,7 @@ class Desk:
             print(f"[bot] print failed: {type(exc).__name__}: {exc}")
             self._say(bot, f"「{title}」出错了，打没打完不清楚。请去打印机看一眼，我不会自动重打。")
             return
-        if res.get("mismatch") and w is not None:
+        if res.get("mismatch"):
             self._store.job_end(job, "refused")
             w.change_paper = True
             self._add(bot, w)

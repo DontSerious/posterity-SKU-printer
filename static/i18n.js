@@ -59,7 +59,7 @@ const I18N = {
     'shot.reupload': '重新上传',
     'shot.a4': 'A4 打印这张图',
     'shot.a4none': '没有找到 A4 打印机：它只在 gw 上（CUPS 里的 EPSON）',
-    'shot.a4confirm': (printer) => `把这张截图打在一张 A4 上？\n\n打印机：${printer}\n等比缩放到一页 A4 里，靠上排\n\n确定开始打印？`,
+    'shot.a4confirm': (printer) => `把这张截图打在一张 A4 上？\n\n打印机：${printer}\n自动裁掉空边，横的图转成横版，占满一页 A4\n\n确定开始打印？`,
     'shot.a4done': (printer) => `已发送到 ${printer}：1 张 A4`,
 
     'txt.placeholder': '每行一个 SKU，例如：\n\nPHC-MIN-MP-WLB X3\nPHC-GCL-DW-WLB X2\nPHC-CLA-DW-WLB X2\nPHC-ELE-BK X1',
@@ -242,7 +242,7 @@ const I18N = {
     'shot.reupload': 'Upload another',
     'shot.a4': 'Print this image on A4',
     'shot.a4none': 'No A4 printer found: it is only on gw (the EPSON in CUPS)',
-    'shot.a4confirm': (printer) => `Print this screenshot on one A4 sheet?\n\nPrinter: ${printer}\nScaled to fit one A4 page, placed at the top\n\nStart printing?`,
+    'shot.a4confirm': (printer) => `Print this screenshot on one A4 sheet?\n\nPrinter: ${printer}\nBlank edges are cut off and a wide image is turned, to fill the A4 page\n\nStart printing?`,
     'shot.a4done': (printer) => `Sent to ${printer}: 1 A4 sheet`,
 
     'txt.placeholder': 'One SKU per line, e.g.\n\nPHC-MIN-MP-WLB X3\nPHC-GCL-DW-WLB X2\nPHC-CLA-DW-WLB X2\nPHC-ELE-BK X1',

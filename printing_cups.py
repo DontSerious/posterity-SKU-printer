@@ -23,7 +23,7 @@ import os
 import subprocess
 import tempfile
 
-from PIL import Image, ImageOps
+from PIL import Image, ImageChops, ImageOps
 
 _TIMEOUT = 15
 A4_MM = (210.0, 297.0)
@@ -90,15 +90,29 @@ def print_images(printer: str, pages: list, dpi: int, job_name: str) -> int:
 
 
 SHEET_DPI = 300
-SHEET_MARGIN_MM = 10.0
+SHEET_MARGIN_MM = 5.0
+TURN_GAIN = 1.05
+
+
+def trim(img: Image.Image) -> Image.Image:
+    """裁掉截图四周同色的空边，留一点余量。整张一个颜色就原样返回。
+
+    以左上角的颜色为底色；差 24 以内算底色，微信压过的 JPEG 空白处有噪点。纯函数。"""
+    g = img.convert("RGB")
+    diff = ImageChops.difference(g, Image.new("RGB", g.size, g.getpixel((0, 0)))).convert("L")
+    box = diff.point(lambda v: 255 if v > 24 else 0).getbbox()
+    if box is None:
+        return img
+    pad = max(2, round(max(g.size) * 0.005))
+    return img.crop((max(0, box[0] - pad), max(0, box[1] - pad), min(g.width, box[2] + pad), min(g.height, box[3] + pad)))
 
 
 def a4_fit_page(img: Image.Image, dpi: int = SHEET_DPI) -> Image.Image:
-    """订单截图 → 一张竖版 A4：四边留 10 mm，等比缩放到正好放进可用区，靠上、水平居中。纯函数。
+    """订单截图 → 一张 A4：裁掉空边，等比放大到占满，四边留 5 mm，靠上、水平居中。纯函数。
 
-    和 a4_pages 相反，这里**要**缩放：截图的像素没有物理尺寸，原样印出来只有邮票大，
-    小图也放大到满宽，好让人拿着纸逐行对照。竖版不转 90°：装箱单都是宽表，
-    转成横版字是大了，可拿在手里要歪着头看。
+    和 a4_pages 相反，这里**要**缩放：截图的像素没有物理尺寸，原样印出来只有邮票大。
+    横着放能更大就按横版排（2026-12-28 用户定：竖着排，纸上大半是空的）。页面本身始终是
+    竖版 A4，横版的内容转 90° 画在上面，不靠打印机驱动去转。
     """
     pw = int(round(A4_MM[0] / 25.4 * dpi))
     ph = int(round(A4_MM[1] / 25.4 * dpi))
@@ -109,12 +123,19 @@ def a4_fit_page(img: Image.Image, dpi: int = SHEET_DPI) -> Image.Image:
         g = g.convert("RGBA")
         bg = Image.new("RGBA", g.size, "white")
         g = Image.alpha_composite(bg, g)
-    g = g.convert("RGB")
-    s = min((pw - 2 * m) / g.width, (ph - 2 * m) / g.height)
+    g = trim(g.convert("RGB"))
+
+    def scale(w, h):
+        return min((w - 2 * m) / g.width, (h - 2 * m) / g.height)
+
+    turn = scale(ph, pw) > scale(pw, ph) * TURN_GAIN
+    if turn:
+        pw, ph = ph, pw
+    s = scale(pw, ph)
     g = g.resize((max(1, round(g.width * s)), max(1, round(g.height * s))), Image.LANCZOS)
     page = Image.new("RGB", (pw, ph), "white")
     page.paste(g, ((pw - g.width) // 2, m))
-    return page
+    return page.transpose(Image.Transpose.ROTATE_90) if turn else page
 
 
 def print_sheet(printer: str, data: bytes, copies: int, job_name: str) -> str:
