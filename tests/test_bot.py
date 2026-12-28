@@ -723,6 +723,27 @@ def test_bind_page_from_the_code_to_a_working_bot(url, tmp_path, wx, monkeypatch
     assert web.get("/api/accounts").get_json() == []
 
 
+def test_a_colleague_is_bound_by_a_code_sent_into_the_chat(chat, store, wx, monkeypatch):
+    """The developer, 2026-12-28: let the bot make a QR code that copies the bot."""
+    started = []
+    monkeypatch.setattr(chat.bots, "start", started.append)
+    colleague = {**LOGIN, "ilink_bot_id": "bot-2", "ilink_user_id": SOMEBODY_ELSE, "bot_token": "other-token"}
+    login = FakeLogin({"status": "expired"}, {"status": "need_verifycode"}, {"status": "scaned"}, {"status": "confirmed", **colleague})
+    bot.Binder(store, chat.bots, login)
+    assert "叫什么" in chat.say("二维码")
+    assert wx.pictures() == []
+    chat.say("小李")
+    chat.hears("二维码过期了")
+    assert len(wx.pictures()) == 1
+    chat.say("1")
+    chat.hears("把数字发给我")
+    chat.say("4207")
+    chat.hears("「小李」绑定好了")
+    assert login.codes == ["4207"] and started == ["bot-2"]
+    assert [(a["name"], a["user_id"]) for a in store.accounts()] == [("Tester", ME), ("小李", SOMEBODY_ELSE)]
+    assert not any("token" in t for t in wx.texts())
+
+
 def test_a_stale_binding_is_shown_as_expired(store, url, wx):
     wx.stale = True
     bot.Bots(store, bot.Printer(url), wx).start_all()

@@ -50,7 +50,8 @@ RETRY_EXPIRED_SECONDS = 3600
 CODE_SECONDS = 180
 
 HELP = ("发给我这三样之一：\n· 订单截图\n· SKU 清单，一行一个，比如 US-PRO-06 X2\n· PDF\n"
-        "我会先把要打的内容发给你看，再列出能做的事，你回数字选。选了「打印」才出纸。")
+        "我会先把要打的内容发给你看，再列出能做的事，你回数字选。选了「打印」才出纸。\n"
+        "想给同事也开一个机器人，回复「二维码」。")
 
 _PRINT = re.compile(r"^打印\s*#?(?:(\d+)(?!\d|\s*份))?\s*(?:(\d+)\s*份)?$")
 _CANCEL = re.compile(r"^取消\s*#?(\d+)?$")
@@ -59,6 +60,7 @@ _CHANGED = re.compile(r"^(?:已换|换好)纸?了?\s*#?(\d+)?$")
 _DROP = re.compile(r"^删\s*(\d+)$")
 _SIZE = re.compile(r"^(\d+(?:\.\d+)?)\s*(?:mm)?\s*[x×*]\s*(\d+(?:\.\d+)?)\s*(?:mm)?$", re.I)
 _PAPER = re.compile(r"^换(?:标签)?纸\s*([^\n]*)$")
+_INVITE = re.compile(r"^(?:(?:给我|发|要|生成)?二维码|复制(?:机器人)?|(?:加|邀请)同事|邀请)$")
 _TEXT_ONLY = re.compile(r"^只(?:打印|印|打)文字$")
 _BARCODE = re.compile(r"^(?:带|加|打印|印)?条码(?:[加和+]文字)?$")
 _EDIT = re.compile(r"^改\s*(\d+)\s+(.+)$", re.S)
@@ -325,6 +327,7 @@ class Desk:
         self._waiting: dict[str, list[Waiting]] = {}
         self._next: dict[str, int] = {}
         self._menu: dict[str, Menu] = {}
+        self.invite = None
 
     def report_interrupted(self) -> None:
         for job in self._store.interrupted():
@@ -348,6 +351,8 @@ class Desk:
         elif m := _PAPER.match(text):
             size = _SIZE.match(m[1])
             self._guard(bot, self._on_paper, size and (float(size[1]), float(size[2])))
+        elif _INVITE.match(text):
+            self._ask_invite(bot)
         elif text in ("预览", "预览图", "看预览", "看预览图"):
             self._guard(bot, self._on_preview)
         elif _TEXT_ONLY.match(text) or _BARCODE.match(text):
@@ -584,6 +589,41 @@ class Desk:
         if note:
             self._say(bot, note)
         self._change(bot, w)
+
+    def _ask_invite(self, bot: str) -> None:
+        self._ask(bot, "给同事开一个机器人。同事叫什么？回名字：", free=lambda name: self._invite(bot, name.strip()[:30]),
+                  back=lambda: self._say(bot, "好，不开了。"))
+
+    def _invite(self, bot: str, name: str) -> None:
+        """把绑定二维码发进聊天，绑定走到哪一步都告诉这个人。和绑定页是同一套过程（Binder）。"""
+        def tell(status: str, content: str) -> None:
+            again = [("再要一张二维码", lambda: self._invite(bot, name))]
+            if status == "scan":
+                try:
+                    self._show(bot, _qr_png(content))
+                except wechat.WeChatError as exc:
+                    print(f"[bot] code not sent: {exc}")
+                    self._ask(bot, "二维码发不出来。回数字：", again)
+                    return
+                self._say(bot, f"这是给「{name}」的二维码，让本人用微信扫，再在手机上点确认。一张码只能绑一个人，几分钟后过期。")
+            elif status == "code":
+                self._ask(bot, f"「{name}」的手机上显示了一串数字，把数字发给我：", free=session["answer"])
+            elif status == "confirm":
+                self._say(bot, f"已经扫了，等「{name}」在手机上点确认。")
+            elif status == "done":
+                self._say(bot, f"「{name}」绑定好了。让本人在新聊天里发一句话试试。")
+            elif status == "already":
+                self._say(bot, "扫码的这个微信已经绑定过，直接用就行。")
+            elif status == "timeout":
+                self._ask(bot, f"给「{name}」的二维码过期了。回数字：", again)
+            elif status == "failed":
+                self._ask(bot, "连不上微信，二维码没办成。回数字：", again)
+
+        session = {}
+        self._say(bot, "正在取二维码，马上发给你。")
+        sid = uuid.uuid4().hex
+        session["answer"] = lambda code: self.invite.give_code(sid, code)
+        self.invite.begin(name, sid, tell, rounds=1)
 
     def _on_text_only(self, bot: str, on: bool) -> None:
         w = self._latest(bot, "rows")
@@ -1010,13 +1050,20 @@ class Binder:
     def __init__(self, store: Store, bots: Bots, api=wechat):
         self._store, self._bots, self._api = store, bots, api
         self._sessions: dict[str, dict] = {}
+        bots.desk.invite = self
 
-    def begin(self, name: str) -> str:
-        sid = uuid.uuid4().hex
-        s = {"status": "loading", "qr": "", "code": "", "name": name}
+    def begin(self, name: str, sid: str = "", tell=None, rounds: int = 4) -> str:
+        """开始一次绑定。tell(状态, 二维码内容) 在每次换状态时叫一次；rounds 是过期后一共出几张码。"""
+        sid = sid or uuid.uuid4().hex
+        s = {"status": "loading", "qr": "", "code": "", "name": name, "tell": tell or (lambda status, content: None)}
         self._sessions[sid] = s
-        threading.Thread(target=self._run, args=(s,), daemon=True, name="bind").start()
+        threading.Thread(target=self._run, args=(s, rounds), daemon=True, name="bind").start()
         return sid
+
+    def _to(self, s: dict, status: str, content: str = "") -> None:
+        if status != s["status"] or content:
+            s["status"] = status
+            s["tell"](status, content)
 
     def view(self, sid: str) -> dict | None:
         s = self._sessions.get(sid)
@@ -1029,17 +1076,18 @@ class Binder:
         s["code"], s["status"] = code, "checking"
         return True
 
-    def _run(self, s: dict) -> None:
+    def _run(self, s: dict, rounds: int) -> None:
         try:
-            for _ in range(4):
+            for _ in range(rounds):
                 login = self._api.start_login([a["token"] for a in self._store.accounts() if not a["expired"]])
-                s["qr"], s["status"], s["code"] = _qr_svg(login["content"]), "scan", ""
+                s["qr"], s["code"] = _qr_svg(login["content"]), ""
+                self._to(s, "scan", login["content"])
                 if self._wait(s, login["qrcode"]):
                     return
-            s["status"] = "timeout"
+            self._to(s, "timeout")
         except wechat.WeChatError as exc:
             print(f"[bot] bind: {exc}")
-            s["status"] = "failed"
+            self._to(s, "failed")
 
     def _wait(self, s: dict, qrcode: str) -> bool:
         """等这张码有结果。True = 结束了，False = 过期，要换一张。"""
@@ -1048,14 +1096,16 @@ class Binder:
             r = self._api.poll_login(qrcode, host, s["code"])
             status = r.get("status") or "wait"
             if "need_verifycode" in status:
-                s["code"], s["status"] = "", "code"
+                s["code"] = ""
+                self._to(s, "code")
                 end = time.time() + CODE_SECONDS
                 while not s["code"]:
                     if time.time() > end:
                         return False
                     time.sleep(0.3)
             elif status == "scaned":
-                s["code"], s["status"] = "", "confirm"
+                s["code"] = ""
+                self._to(s, "confirm")
                 time.sleep(1)
             elif status == "scaned_but_redirect" and r.get("redirect_host"):
                 host = f"https://{r['redirect_host']}"
@@ -1063,10 +1113,10 @@ class Binder:
                 if not (r.get("bot_token") and r.get("ilink_bot_id") and r.get("ilink_user_id")):
                     raise wechat.WeChatError("绑定回包不全")
                 self._bots.start(self._store.bind(s["name"], r))
-                s["status"] = "done"
+                self._to(s, "done")
                 return True
             elif status == "binded_redirect":
-                s["status"] = "already"
+                self._to(s, "already")
                 return True
             elif status in ("expired", "verify_code_blocked"):
                 return False
@@ -1079,6 +1129,14 @@ def _qr_svg(content: str) -> str:
     from qrcode.image.svg import SvgPathImage
 
     return qrcode.make(content, image_factory=SvgPathImage, border=2).to_string(encoding="unicode")
+
+
+def _qr_png(content: str) -> bytes:
+    import qrcode
+
+    buf = io.BytesIO()
+    qrcode.make(content, box_size=12).save(buf, "PNG")
+    return buf.getvalue()
 
 
 def create_web(store: Store, binder: Binder) -> Flask:
